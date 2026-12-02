@@ -10,6 +10,9 @@ find_package(SDL2 REQUIRED)
 
 add_executable(gbemu
     src/main.c
+    src/cartridge.c
+    src/mmu.c
+    src/cpu.c
 )
 
 target_include_directories(gbemu PRIVATE ${SDL2_INCLUDE_DIRS})
