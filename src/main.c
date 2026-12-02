@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "apu.h"
 #include "cartridge.h"
 #include "cpu.h"
 #include "joypad.h"
@@ -139,7 +140,8 @@ static void handle_sdl_key(Joypad *jp, SDL_Keycode key, bool pressed) {
     }
 }
 
-static int run_headless(CPU *cpu, PPU *ppu, SerialMonitor *mon, uint64_t max_cycles, const char *dump_ppm) {
+static int run_headless(CPU *cpu, PPU *ppu, APU *apu, SerialMonitor *mon,
+                        uint64_t max_cycles, const char *dump_ppm) {
     bool mem_running = false;
     bool serial_active = false;
 
@@ -148,6 +150,9 @@ static int run_headless(CPU *cpu, PPU *ppu, SerialMonitor *mon, uint64_t max_cyc
         int cycles = cpu_step(cpu);
         if (cycles < 0) {
             return 1;
+        }
+        if (apu) {
+            apu->out_count = 0u; /* Αποτροπή γεμίσματος buffer σε headless mode */
         }
         if (mon->len != prev_len) {
             serial_active = true;
@@ -177,12 +182,12 @@ static int run_headless(CPU *cpu, PPU *ppu, SerialMonitor *mon, uint64_t max_cyc
     return 1;
 }
 
-static int run_sdl(CPU *cpu, PPU *ppu, Joypad *jp, SerialMonitor *mon,
+static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
                    uint64_t max_cycles, const char *dump_ppm) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
         fprintf(stderr, "SDL_Init unavailable (%s), falling back to headless mode.\n",
                 SDL_GetError());
-        return run_headless(cpu, ppu, mon, max_cycles, dump_ppm);
+        return run_headless(cpu, ppu, apu, mon, max_cycles, dump_ppm);
     }
 
     SDL_Window *window = SDL_CreateWindow(
@@ -198,7 +203,7 @@ static int run_sdl(CPU *cpu, PPU *ppu, Joypad *jp, SerialMonitor *mon,
         fprintf(stderr, "SDL_CreateWindow unavailable (%s), falling back to headless mode.\n",
                 SDL_GetError());
         SDL_Quit();
-        return run_headless(cpu, ppu, mon, max_cycles, dump_ppm);
+        return run_headless(cpu, ppu, apu, mon, max_cycles, dump_ppm);
     }
 
     SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
@@ -225,6 +230,17 @@ static int run_sdl(CPU *cpu, PPU *ppu, Joypad *jp, SerialMonitor *mon,
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
+    }
+
+    SDL_AudioSpec want;
+    memset(&want, 0, sizeof(want));
+    want.freq     = (int)APU_SAMPLE_RATE;
+    want.format   = AUDIO_F32SYS;
+    want.channels = 2;
+    want.samples  = 1024;
+    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (audio_dev != 0) {
+        SDL_PauseAudioDevice(audio_dev, 0);
     }
 
     const double freq = (double)SDL_GetPerformanceFrequency();
@@ -266,6 +282,14 @@ static int run_sdl(CPU *cpu, PPU *ppu, Joypad *jp, SerialMonitor *mon,
             frame_cycles += step_cycles;
         }
 
+        if (audio_dev != 0 && apu->out_count > 0u) {
+            uint32_t max_queued_bytes = (uint32_t)(APU_SAMPLE_RATE * 2u * sizeof(float) / 10u);
+            if (SDL_GetQueuedAudioSize(audio_dev) < max_queued_bytes) {
+                SDL_QueueAudio(audio_dev, apu->out_buf, (uint32_t)(apu->out_count * sizeof(float)));
+            }
+            apu->out_count = 0u;
+        }
+
         SDL_UpdateTexture(texture, NULL, ppu->framebuffer, GB_WIDTH * (int)sizeof(uint32_t));
         SDL_RenderClear(renderer);
         SDL_RenderCopy(renderer, texture, NULL, NULL);
@@ -291,6 +315,9 @@ static int run_sdl(CPU *cpu, PPU *ppu, Joypad *jp, SerialMonitor *mon,
         (void)write_ppm(dump_ppm, ppu->framebuffer);
     }
 
+    if (audio_dev != 0) {
+        SDL_CloseAudioDevice(audio_dev);
+    }
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
@@ -339,6 +366,7 @@ int main(int argc, char *argv[]) {
 
     MMU mmu;
     PPU ppu;
+    APU apu;
     Joypad joypad;
     CPU cpu;
     SerialMonitor mon;
@@ -346,8 +374,10 @@ int main(int argc, char *argv[]) {
 
     mmu_init(&mmu, &cart);
     ppu_init(&ppu, &mmu);
+    apu_init(&apu);
     joypad_init(&joypad, &mmu);
     mmu_attach_ppu(&mmu, &ppu);
+    mmu_attach_apu(&mmu, &apu);
     mmu_attach_joypad(&mmu, &joypad);
     mmu_set_serial_callback(&mmu, on_serial_byte, &mon);
     cpu_init(&cpu, &mmu);
@@ -357,9 +387,10 @@ int main(int argc, char *argv[]) {
     }
 
     int status = headless
-        ? run_headless(&cpu, &ppu, &mon, max_cycles, dump_ppm)
-        : run_sdl(&cpu, &ppu, &joypad, &mon, max_cycles, dump_ppm);
+        ? run_headless(&cpu, &ppu, &apu, &mon, max_cycles, dump_ppm)
+        : run_sdl(&cpu, &ppu, &apu, &joypad, &mon, max_cycles, dump_ppm);
 
+    cartridge_save_ram(&cart);
     cartridge_unload(&cart);
     return status;
 }

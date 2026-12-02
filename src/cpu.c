@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "ppu.h"
+#include "apu.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -125,6 +126,10 @@ void cpu_tick_m_cycle(CPU *cpu) {
 
     cpu->mmu->io[0x04] = (uint8_t)(cpu->div_counter >> 8);
     mmu_tick_dma(cpu->mmu);
+
+    if (cpu->mmu->apu != NULL) {
+        apu_tick(cpu->mmu->apu);
+    }
 
     if (cpu->mmu->ppu != NULL) {
         ppu_tick(cpu->mmu->ppu);

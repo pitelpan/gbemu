@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "mbc.h"
 
 typedef struct {
     uint8_t *rom;
@@ -19,16 +20,14 @@ typedef struct {
     uint8_t  ram_size_code;
     uint8_t  header_checksum;
 
-    /* MBC1 state */
-    bool     ram_enabled;
-    uint8_t  rom_bank_low;
-    uint8_t  ram_or_rom_high;
-    uint8_t  banking_mode;
+    char     save_path[1024];
+    MBC      mbc;
 } Cartridge;
 
 bool    cartridge_load(Cartridge *cart, const char *path);
 bool    cartridge_load_buffer(Cartridge *cart, const uint8_t *data, size_t size);
 void    cartridge_unload(Cartridge *cart);
+bool    cartridge_save_ram(const Cartridge *cart);
 
 uint8_t cartridge_read(const Cartridge *cart, uint16_t addr);
 void    cartridge_write(Cartridge *cart, uint16_t addr, uint8_t val);

@@ -1,6 +1,7 @@
 #include "mmu.h"
 #include "ppu.h"
 #include "joypad.h"
+#include "apu.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -51,6 +52,10 @@ void mmu_attach_ppu(MMU *mmu, PPU *ppu) {
 
 void mmu_attach_joypad(MMU *mmu, Joypad *joypad) {
     mmu->joypad = joypad;
+}
+
+void mmu_attach_apu(MMU *mmu, APU *apu) {
+    mmu->apu = apu;
 }
 
 void mmu_set_tick_callback(MMU *mmu, MmuTickCallback cb, void *ctx) {
@@ -133,6 +138,9 @@ uint8_t mmu_peek8(const MMU *mmu, uint16_t addr) {
         if (addr == 0xFF00u && mmu->joypad != NULL) {
             return joypad_read(mmu->joypad);
         }
+        if (addr >= 0xFF10u && addr <= 0xFF3Fu && mmu->apu != NULL) {
+            return apu_read(mmu->apu, addr);
+        }
         if (addr >= 0xFF40u && addr <= 0xFF4Bu && addr != 0xFF46u && mmu->ppu != NULL) {
             return ppu_read(mmu->ppu, addr);
         }
@@ -212,6 +220,10 @@ void mmu_poke8(MMU *mmu, uint16_t addr, uint8_t val) {
     if (addr < 0xFF80u) {
         if (addr == 0xFF00u && mmu->joypad != NULL) {
             joypad_write(mmu->joypad, val);
+            return;
+        }
+        if (addr >= 0xFF10u && addr <= 0xFF3Fu && mmu->apu != NULL) {
+            apu_write(mmu->apu, addr, val);
             return;
         }
         if (addr >= 0xFF40u && addr <= 0xFF4Bu && addr != 0xFF46u && mmu->ppu != NULL) {

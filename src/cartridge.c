@@ -3,65 +3,117 @@
 #include <stdlib.h>
 #include <string.h>
 
-static size_t decode_ram_size(uint8_t code) {
-    switch (code) {
-        case 0x02: return 0x2000u;  /* 8 KB */
-        case 0x03: return 0x8000u;  /* 32 KB (4 x 8 KB) */
-        case 0x04: return 0x20000u; /* 128 KB (16 x 8 KB) */
-        case 0x05: return 0x10000u; /* 64 KB (8 x 8 KB) */
+static size_t decode_ram_size(const Cartridge *cart) {
+    if (cart->mbc.type == MBC_2) {
+        return 512u; /* Ενσωματωμένη 512x4-bit RAM στο MBC2 */
+    }
+    switch (cart->ram_size_code) {
+        case 0x00: return 0u;
+        case 0x01: return 2u * 1024u;
+        case 0x02: return 8u * 1024u;
+        case 0x03: return 32u * 1024u;
+        case 0x04: return 128u * 1024u;
+        case 0x05: return 64u * 1024u;
         default:   return 0u;
     }
 }
 
-static bool is_mbc1(uint8_t cart_type) {
-    return cart_type == 0x01u || cart_type == 0x02u || cart_type == 0x03u;
+static void build_save_path(char *dst, size_t dst_size, const char *rom_path) {
+    snprintf(dst, dst_size, "%s", rom_path);
+    char *dot = strrchr(dst, '.');
+    char *slash = strrchr(dst, '/');
+    if (dot && (!slash || dot > slash)) {
+        snprintf(dot, dst_size - (size_t)(dot - dst), ".sav");
+    } else {
+        size_t len = strlen(dst);
+        if (len + 4u < dst_size) {
+            memcpy(dst + len, ".sav", 5u);
+        }
+    }
 }
 
-static uint32_t rom_bank_count(const Cartridge *cart) {
-    uint32_t count = (uint32_t)(cart->rom_size / 0x4000u);
-    return count > 0u ? count : 1u;
-}
-
-static void parse_header(Cartridge *cart) {
-    if (cart->rom_size < 0x0150u) {
+static void cartridge_load_ram(Cartridge *cart) {
+    if (!cart->mbc.has_battery || cart->save_path[0] == '\0') {
         return;
     }
+    FILE *fp = fopen(cart->save_path, "rb");
+    if (!fp) {
+        return;
+    }
+    if (cart->ram && cart->ram_size > 0u) {
+        size_t n = fread(cart->ram, 1u, cart->ram_size, fp);
+        if (n > 0u) {
+            printf("Loaded battery save: %s (%zu bytes)\n", cart->save_path, n);
+        }
+    }
+    if (cart->mbc.has_rtc) {
+        uint8_t rtc_data[5];
+        int64_t saved_ts = 0;
+        if (fread(rtc_data, 1u, 5u, fp) == 5u && fread(&saved_ts, sizeof(saved_ts), 1u, fp) == 1u) {
+            memcpy(cart->mbc.rtc_regs, rtc_data, 5u);
+            cart->mbc.rtc_base_time = (time_t)saved_ts;
+        }
+    }
+    fclose(fp);
+}
+
+bool cartridge_save_ram(const Cartridge *cart) {
+    if (!cart || !cart->mbc.has_battery || cart->save_path[0] == '\0') {
+        return false;
+    }
+    if ((!cart->ram || cart->ram_size == 0u) && !cart->mbc.has_rtc) {
+        return false;
+    }
+
+    FILE *fp = fopen(cart->save_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "Warning: Failed to write save file: %s\n", cart->save_path);
+        return false;
+    }
+
+    if (cart->ram && cart->ram_size > 0u) {
+        fwrite(cart->ram, 1u, cart->ram_size, fp);
+    }
+    if (cart->mbc.has_rtc) {
+        int64_t ts = (int64_t)cart->mbc.rtc_base_time;
+        fwrite(cart->mbc.rtc_regs, 1u, 5u, fp);
+        fwrite(&ts, sizeof(ts), 1u, fp);
+    }
+
+    fclose(fp);
+    printf("Saved battery RAM: %s\n", cart->save_path);
+    return true;
+}
+
+bool cartridge_load_buffer(Cartridge *cart, const uint8_t *data, size_t size) {
+    if (!cart || !data || size < 0x0150u) {
+        return false;
+    }
+
+    memset(cart, 0, sizeof(Cartridge));
+    cart->rom = (uint8_t *)malloc(size);
+    if (!cart->rom) {
+        return false;
+    }
+    memcpy(cart->rom, data, size);
+    cart->rom_size = size;
 
     memcpy(cart->title, &cart->rom[0x0134], 16u);
-    cart->title[16] = '\0';
-
+    cart->title[16]       = '\0';
     cart->cgb_flag        = cart->rom[0x0143];
     cart->cart_type       = cart->rom[0x0147];
     cart->rom_size_code   = cart->rom[0x0148];
     cart->ram_size_code   = cart->rom[0x0149];
     cart->header_checksum = cart->rom[0x014D];
-}
 
-static bool init_cartridge_storage(Cartridge *cart, const uint8_t *data, size_t size) {
-    memset(cart, 0, sizeof(Cartridge));
+    mbc_init(&cart->mbc, cart->cart_type);
 
-    if (!data || size == 0u) {
-        return false;
-    }
-
-    cart->rom = (uint8_t *)malloc(size);
-    if (!cart->rom) {
-        return false;
-    }
-
-    memcpy(cart->rom, data, size);
-    cart->rom_size = size;
-    cart->rom_bank_low = 1u;
-
-    parse_header(cart);
-
-    cart->ram_size = decode_ram_size(cart->ram_size_code);
+    cart->ram_size = decode_ram_size(cart);
     if (cart->ram_size > 0u) {
-        cart->ram = (uint8_t *)calloc(1u, cart->ram_size);
+        cart->ram = (uint8_t *)calloc(cart->ram_size, 1u);
         if (!cart->ram) {
             free(cart->rom);
             cart->rom = NULL;
-            cart->rom_size = 0u;
             return false;
         }
     }
@@ -70,145 +122,70 @@ static bool init_cartridge_storage(Cartridge *cart, const uint8_t *data, size_t 
 }
 
 bool cartridge_load(Cartridge *cart, const char *path) {
-    if (!cart || !path) {
-        return false;
-    }
-
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         return false;
     }
 
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return false;
-    }
-
-    long file_len = ftell(fp);
-    if (file_len <= 0) {
-        fclose(fp);
-        return false;
-    }
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
     rewind(fp);
 
-    size_t size = (size_t)file_len;
-    uint8_t *buf = (uint8_t *)malloc(size);
+    if (fsize < 0x0150) {
+        fclose(fp);
+        return false;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsize);
     if (!buf) {
         fclose(fp);
         return false;
     }
 
-    size_t read_bytes = fread(buf, 1u, size, fp);
+    size_t read_n = fread(buf, 1u, (size_t)fsize, fp);
     fclose(fp);
 
-    if (read_bytes != size) {
+    if (read_n != (size_t)fsize) {
         free(buf);
         return false;
     }
 
-    bool ok = init_cartridge_storage(cart, buf, size);
+    bool ok = cartridge_load_buffer(cart, buf, (size_t)fsize);
     free(buf);
-    return ok;
-}
 
-bool cartridge_load_buffer(Cartridge *cart, const uint8_t *data, size_t size) {
-    if (!cart) {
-        return false;
+    if (ok) {
+        build_save_path(cart->save_path, sizeof(cart->save_path), path);
+        cartridge_load_ram(cart);
     }
-    return init_cartridge_storage(cart, data, size);
+    return ok;
 }
 
 void cartridge_unload(Cartridge *cart) {
     if (!cart) {
         return;
     }
-    free(cart->rom);
-    free(cart->ram);
-    memset(cart, 0, sizeof(Cartridge));
+    if (cart->rom) {
+        free(cart->rom);
+        cart->rom = NULL;
+    }
+    if (cart->ram) {
+        free(cart->ram);
+        cart->ram = NULL;
+    }
+    cart->rom_size = 0u;
+    cart->ram_size = 0u;
 }
 
 uint8_t cartridge_read(const Cartridge *cart, uint16_t addr) {
-    if (!cart || !cart->rom || cart->rom_size == 0u) {
+    if (!cart) {
         return 0xFFu;
     }
-
-    if (addr < 0x4000u) {
-        uint32_t bank = 0u;
-        if (is_mbc1(cart->cart_type) && cart->banking_mode == 1u) {
-            bank = ((uint32_t)cart->ram_or_rom_high << 5) % rom_bank_count(cart);
-        }
-        size_t offset = (size_t)bank * 0x4000u + (size_t)addr;
-        return offset < cart->rom_size ? cart->rom[offset] : 0xFFu;
-    }
-
-    if (addr < 0x8000u) {
-        uint32_t bank = 1u;
-        if (is_mbc1(cart->cart_type)) {
-            uint8_t low = cart->rom_bank_low & 0x1Fu;
-            if (low == 0u) {
-                low = 1u;
-            }
-            bank = (((uint32_t)cart->ram_or_rom_high << 5) | low) % rom_bank_count(cart);
-        }
-        size_t offset = (size_t)bank * 0x4000u + (size_t)(addr - 0x4000u);
-        return offset < cart->rom_size ? cart->rom[offset] : 0xFFu;
-    }
-
-    if (addr >= 0xA000u && addr <= 0xBFFFu) {
-        if (!cart->ram || cart->ram_size == 0u) {
-            return 0xFFu;
-        }
-        if (is_mbc1(cart->cart_type) && !cart->ram_enabled) {
-            return 0xFFu;
-        }
-        uint32_t ram_bank = 0u;
-        if (is_mbc1(cart->cart_type) && cart->banking_mode == 1u) {
-            ram_bank = cart->ram_or_rom_high;
-        }
-        size_t offset = ((size_t)ram_bank * 0x2000u + (size_t)(addr - 0xA000u)) % cart->ram_size;
-        return cart->ram[offset];
-    }
-
-    return 0xFFu;
+    return mbc_read(&cart->mbc, cart->rom, cart->rom_size, cart->ram, cart->ram_size, addr);
 }
 
 void cartridge_write(Cartridge *cart, uint16_t addr, uint8_t val) {
     if (!cart) {
         return;
     }
-
-    if (is_mbc1(cart->cart_type)) {
-        if (addr < 0x2000u) {
-            cart->ram_enabled = ((val & 0x0Fu) == 0x0Au);
-            return;
-        }
-        if (addr < 0x4000u) {
-            uint8_t low = val & 0x1Fu;
-            cart->rom_bank_low = (low == 0u) ? 1u : low;
-            return;
-        }
-        if (addr < 0x6000u) {
-            cart->ram_or_rom_high = val & 0x03u;
-            return;
-        }
-        if (addr < 0x8000u) {
-            cart->banking_mode = val & 0x01u;
-            return;
-        }
-    }
-
-    if (addr >= 0xA000u && addr <= 0xBFFFu) {
-        if (!cart->ram || cart->ram_size == 0u) {
-            return;
-        }
-        if (is_mbc1(cart->cart_type) && !cart->ram_enabled) {
-            return;
-        }
-        uint32_t ram_bank = 0u;
-        if (is_mbc1(cart->cart_type) && cart->banking_mode == 1u) {
-            ram_bank = cart->ram_or_rom_high;
-        }
-        size_t offset = ((size_t)ram_bank * 0x2000u + (size_t)(addr - 0xA000u)) % cart->ram_size;
-        cart->ram[offset] = val;
-    }
+    mbc_write(&cart->mbc, cart->ram, cart->ram_size, addr, val);
 }

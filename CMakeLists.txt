@@ -11,9 +11,11 @@ find_package(SDL2 REQUIRED)
 add_executable(gbemu
     src/main.c
     src/cartridge.c
+    src/mbc.c
     src/mmu.c
     src/cpu.c
     src/ppu.c
+    src/apu.c
     src/joypad.c
 )
 
