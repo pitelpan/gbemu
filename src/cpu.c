@@ -87,15 +87,25 @@ void cpu_init(CPU *cpu, MMU *mmu) {
     memset(cpu, 0, sizeof(CPU));
     cpu->mmu = mmu;
 
-    /* Post-Boot ROM κατάσταση καταχωρητών για DMG (Pan Docs) */
-    cpu_set_af(cpu, 0x01B0u);
-    cpu_set_bc(cpu, 0x0013u);
-    cpu_set_de(cpu, 0x00D8u);
-    cpu_set_hl(cpu, 0x014Du);
-    cpu->sp = 0xFFFEu;
-    cpu->pc = 0x0100u;
+    if (mmu->boot_rom_active) {
+        cpu_set_af(cpu, 0x0000u);
+        cpu_set_bc(cpu, 0x0000u);
+        cpu_set_de(cpu, 0x0000u);
+        cpu_set_hl(cpu, 0x0000u);
+        cpu->sp = 0x0000u;
+        cpu->pc = 0x0000u;
+        cpu->div_counter = 0x0000u;
+    } else {
+        /* Post-Boot ROM κατάσταση καταχωρητών για DMG (Pan Docs) */
+        cpu_set_af(cpu, 0x01B0u);
+        cpu_set_bc(cpu, 0x0013u);
+        cpu_set_de(cpu, 0x00D8u);
+        cpu_set_hl(cpu, 0x014Du);
+        cpu->sp = 0xFFFEu;
+        cpu->pc = 0x0100u;
+        cpu->div_counter = 0xABCCu;
+    }
 
-    cpu->div_counter = 0xABCCu;
     mmu->io[0x04] = (uint8_t)(cpu->div_counter >> 8);
 
     mmu_set_tick_callback(mmu, mmu_tick_bridge, cpu);

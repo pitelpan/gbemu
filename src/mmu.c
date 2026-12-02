@@ -46,8 +46,39 @@ void mmu_init(MMU *mmu, Cartridge *cart) {
     mmu->ie       = 0x00u; /* IE */
 }
 
+bool mmu_load_boot_rom(MMU *mmu, const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+
+    size_t n = fread(mmu->boot_rom, 1u, sizeof(mmu->boot_rom), fp);
+    fclose(fp);
+
+    if (n != sizeof(mmu->boot_rom)) {
+        return false;
+    }
+
+    mmu->boot_rom_loaded = true;
+    mmu->boot_rom_active = true;
+
+    /* Μηδενισμός I/O για εκτέλεση από Power-On (0x0000) */
+    memset(mmu->io, 0, sizeof(mmu->io));
+    mmu->io[0x00] = 0xCFu; /* P1 */
+    mmu->io[0x02] = 0x7Eu; /* SC */
+    mmu->io[0x07] = 0xF8u; /* TAC */
+    mmu->io[0x0F] = 0xE0u; /* IF */
+    mmu->io[0x40] = 0x00u; /* LCDC (σβηστή οθόνη στην εκκίνηση) */
+    mmu->io[0x41] = 0x80u; /* STAT */
+    mmu->ie       = 0x00u;
+    return true;
+}
+
 void mmu_attach_ppu(MMU *mmu, PPU *ppu) {
     mmu->ppu = ppu;
+    if (mmu->boot_rom_active && mmu->ppu != NULL) {
+        ppu_write(mmu->ppu, 0xFF40u, 0x00u);
+    }
 }
 
 void mmu_attach_joypad(MMU *mmu, Joypad *joypad) {
@@ -93,6 +124,10 @@ void mmu_tick_dma(MMU *mmu) {
 }
 
 uint8_t mmu_peek8(const MMU *mmu, uint16_t addr) {
+    if (addr < 0x0100u && mmu->boot_rom_active) {
+        return mmu->boot_rom[addr];
+    }
+
     if (addr < 0x8000u) {
         return mmu->cart ? cartridge_read(mmu->cart, addr) : 0xFFu;
     }
@@ -155,6 +190,8 @@ uint8_t mmu_peek8(const MMU *mmu, uint16_t addr) {
                 return (uint8_t)(0xF8u | (mmu->io[0x07] & 0x07u));
             case 0x0Fu: /* IF */
                 return (uint8_t)(0xE0u | (mmu->io[0x0F] & 0x1Fu));
+            case 0x50u: /* BOOT ROM Disable */
+                return mmu->boot_rom_active ? 0xFEu : 0xFFu;
             default:
                 return mmu->io[reg];
         }
@@ -264,6 +301,12 @@ void mmu_poke8(MMU *mmu, uint16_t addr, uint8_t val) {
                 mmu->dma_source_high = val;
                 mmu->dma_byte_index  = 0u;
                 mmu->dma_start_delay = 1u;
+                break;
+            case 0x50u: /* BOOT ROM Unmap (μόλις γραφτεί != 0, κλειδώνει μόνιμα εκτός) */
+                if ((val & 0x01u) != 0u) {
+                    mmu->boot_rom_active = false;
+                }
+                mmu->io[0x50] = val;
                 break;
             default:
                 mmu->io[reg] = val;

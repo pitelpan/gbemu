@@ -19,6 +19,10 @@ typedef struct MMU {
     Joypad    *joypad;
     APU       *apu;
 
+    uint8_t boot_rom[0x100];   /* 256-byte DMG Boot ROM (0x0000 - 0x00FF) */
+    bool    boot_rom_loaded;
+    bool    boot_rom_active;
+
     uint8_t vram[2][0x2000];   /* 0x8000 - 0x9FFF (2 banks για GBC) */
     uint8_t eram[0x2000];      /* 0xA000 - 0xBFFF (8KB βασική External RAM) */
     uint8_t wram[8][0x1000];   /* 0xC000 - 0xDFFF (8 banks για GBC) */
@@ -45,6 +49,7 @@ typedef struct MMU {
 } MMU;
 
 void mmu_init(MMU *mmu, Cartridge *cart);
+bool mmu_load_boot_rom(MMU *mmu, const char *path);
 void mmu_attach_ppu(MMU *mmu, PPU *ppu);
 void mmu_attach_joypad(MMU *mmu, Joypad *joypad);
 void mmu_attach_apu(MMU *mmu, APU *apu);

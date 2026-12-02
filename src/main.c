@@ -26,7 +26,9 @@ typedef struct {
 } SerialMonitor;
 
 static void print_usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [--headless] [--max-cycles <N>] [--dump-ppm <out.ppm>] <rom.gb>\n", prog);
+    fprintf(stderr,
+            "Usage: %s [--bootrom <dmg_boot.bin>] [--headless] [--max-cycles <N>] [--dump-ppm <out.ppm>] <rom.gb>\n",
+            prog);
 }
 
 static void on_serial_byte(void *ctx, uint8_t ch) {
@@ -152,7 +154,7 @@ static int run_headless(CPU *cpu, PPU *ppu, APU *apu, SerialMonitor *mon,
             return 1;
         }
         if (apu) {
-            apu->out_count = 0u; /* Αποτροπή γεμίσματος buffer σε headless mode */
+            apu->out_count = 0u;
         }
         if (mon->len != prev_len) {
             serial_active = true;
@@ -329,11 +331,14 @@ int main(int argc, char *argv[]) {
     bool headless = false;
     uint64_t max_cycles = 0u;
     const char *dump_ppm = NULL;
+    const char *bootrom_path = NULL;
     const char *rom_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (strcmp(argv[i], "--bootrom") == 0 && i + 1 < argc) {
+            bootrom_path = argv[++i];
         } else if (strcmp(argv[i], "--max-cycles") == 0 && i + 1 < argc) {
             max_cycles = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) {
@@ -373,8 +378,21 @@ int main(int argc, char *argv[]) {
     memset(&mon, 0, sizeof(mon));
 
     mmu_init(&mmu, &cart);
+    if (bootrom_path) {
+        if (!mmu_load_boot_rom(&mmu, bootrom_path)) {
+            fprintf(stderr, "Failed to load Boot ROM (must be 256 bytes): %s\n", bootrom_path);
+            cartridge_unload(&cart);
+            return 1;
+        }
+        printf("Loaded DMG Boot ROM: %s\n", bootrom_path);
+    }
+
     ppu_init(&ppu, &mmu);
     apu_init(&apu);
+    if (mmu.boot_rom_active) {
+        memset(&apu, 0, sizeof(apu));
+        apu.power = true;
+    }
     joypad_init(&joypad, &mmu);
     mmu_attach_ppu(&mmu, &ppu);
     mmu_attach_apu(&mmu, &apu);
