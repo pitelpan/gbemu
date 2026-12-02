@@ -13,6 +13,8 @@ add_executable(gbemu
     src/cartridge.c
     src/mmu.c
     src/cpu.c
+    src/ppu.c
+    src/joypad.c
 )
 
 target_include_directories(gbemu PRIVATE ${SDL2_INCLUDE_DIRS})

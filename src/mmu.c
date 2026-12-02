@@ -1,10 +1,25 @@
 #include "mmu.h"
+#include "ppu.h"
+#include "joypad.h"
 #include <stdio.h>
 #include <string.h>
 
 static bool dma_blocks_addr(const MMU *mmu, uint16_t addr) {
     /* Κατά τη διάρκεια ενεργού OAM DMA, η CPU έχει πρόσβαση μόνο σε HRAM/IO */
     return mmu->dma_active && mmu->dma_start_delay == 0u && addr < 0xFF00u;
+}
+
+static bool ppu_blocks_addr(const MMU *mmu, uint16_t addr) {
+    if (!mmu->ppu) {
+        return false;
+    }
+    if (addr >= 0x8000u && addr < 0xA000u) {
+        return ppu_vram_blocked(mmu->ppu);
+    }
+    if (addr >= 0xFE00u && addr < 0xFEA0u) {
+        return ppu_oam_blocked(mmu->ppu);
+    }
+    return false;
 }
 
 void mmu_init(MMU *mmu, Cartridge *cart) {
@@ -25,7 +40,17 @@ void mmu_init(MMU *mmu, Cartridge *cart) {
     mmu->io[0x40] = 0x91u; /* LCDC */
     mmu->io[0x41] = 0x85u; /* STAT */
     mmu->io[0x47] = 0xFCu; /* BGP */
+    mmu->io[0x48] = 0xFFu; /* OBP0 */
+    mmu->io[0x49] = 0xFFu; /* OBP1 */
     mmu->ie       = 0x00u; /* IE */
+}
+
+void mmu_attach_ppu(MMU *mmu, PPU *ppu) {
+    mmu->ppu = ppu;
+}
+
+void mmu_attach_joypad(MMU *mmu, Joypad *joypad) {
+    mmu->joypad = joypad;
 }
 
 void mmu_set_tick_callback(MMU *mmu, MmuTickCallback cb, void *ctx) {
@@ -105,6 +130,13 @@ uint8_t mmu_peek8(const MMU *mmu, uint16_t addr) {
     }
 
     if (addr < 0xFF80u) {
+        if (addr == 0xFF00u && mmu->joypad != NULL) {
+            return joypad_read(mmu->joypad);
+        }
+        if (addr >= 0xFF40u && addr <= 0xFF4Bu && addr != 0xFF46u && mmu->ppu != NULL) {
+            return ppu_read(mmu->ppu, addr);
+        }
+
         uint8_t reg = (uint8_t)(addr - 0xFF00u);
         switch (reg) {
             case 0x00u: /* P1 / JOYP */
@@ -178,6 +210,15 @@ void mmu_poke8(MMU *mmu, uint16_t addr, uint8_t val) {
     }
 
     if (addr < 0xFF80u) {
+        if (addr == 0xFF00u && mmu->joypad != NULL) {
+            joypad_write(mmu->joypad, val);
+            return;
+        }
+        if (addr >= 0xFF40u && addr <= 0xFF4Bu && addr != 0xFF46u && mmu->ppu != NULL) {
+            ppu_write(mmu->ppu, addr, val);
+            return;
+        }
+
         uint8_t reg = (uint8_t)(addr - 0xFF00u);
         switch (reg) {
             case 0x00u: /* JOYP: μόνο τα bits 4-5 είναι εγγράψιμα */
@@ -231,7 +272,7 @@ uint8_t mmu_read8(MMU *mmu, uint16_t addr) {
     if (mmu->on_tick) {
         mmu->on_tick(mmu->tick_ctx);
     }
-    if (dma_blocks_addr(mmu, addr)) {
+    if (dma_blocks_addr(mmu, addr) || ppu_blocks_addr(mmu, addr)) {
         return 0xFFu;
     }
     return mmu_peek8(mmu, addr);
@@ -241,7 +282,7 @@ void mmu_write8(MMU *mmu, uint16_t addr, uint8_t val) {
     if (mmu->on_tick) {
         mmu->on_tick(mmu->tick_ctx);
     }
-    if (dma_blocks_addr(mmu, addr)) {
+    if (dma_blocks_addr(mmu, addr) || ppu_blocks_addr(mmu, addr)) {
         return;
     }
     if (addr >= 0xFF04u && addr <= 0xFF07u && mmu->on_io_write) {

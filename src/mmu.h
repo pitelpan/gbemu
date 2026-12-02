@@ -5,12 +5,17 @@
 #include <stdbool.h>
 #include "cartridge.h"
 
+typedef struct PPU PPU;
+typedef struct Joypad Joypad;
+
 typedef void (*MmuTickCallback)(void *ctx);
 typedef void (*MmuIoWriteCallback)(void *ctx, uint16_t addr, uint8_t val);
 typedef void (*MmuSerialCallback)(void *ctx, uint8_t ch);
 
-typedef struct {
+typedef struct MMU {
     Cartridge *cart;
+    PPU       *ppu;
+    Joypad    *joypad;
 
     uint8_t vram[2][0x2000];   /* 0x8000 - 0x9FFF (2 banks για GBC) */
     uint8_t eram[0x2000];      /* 0xA000 - 0xBFFF (8KB βασική External RAM) */
@@ -38,6 +43,8 @@ typedef struct {
 } MMU;
 
 void mmu_init(MMU *mmu, Cartridge *cart);
+void mmu_attach_ppu(MMU *mmu, PPU *ppu);
+void mmu_attach_joypad(MMU *mmu, Joypad *joypad);
 void mmu_set_tick_callback(MMU *mmu, MmuTickCallback cb, void *ctx);
 void mmu_set_io_write_callback(MMU *mmu, MmuIoWriteCallback cb, void *ctx);
 void mmu_set_serial_callback(MMU *mmu, MmuSerialCallback cb, void *ctx);

@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "ppu.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -125,8 +126,10 @@ void cpu_tick_m_cycle(CPU *cpu) {
     cpu->mmu->io[0x04] = (uint8_t)(cpu->div_counter >> 8);
     mmu_tick_dma(cpu->mmu);
 
-    /* Προσωρινή ανανέωση LY (0..153 ανά 114 M-cycles) για ROMs που περιμένουν VBlank */
-    if ((cpu->mmu->io[0x40] & 0x80u) != 0u) {
+    if (cpu->mmu->ppu != NULL) {
+        ppu_tick(cpu->mmu->ppu);
+    } else if ((cpu->mmu->io[0x40] & 0x80u) != 0u) {
+        /* Προσωρινή ανανέωση LY όταν δεν έχει συνδεθεί PPU */
         cpu->ppu_ly_cycles++;
         if (cpu->ppu_ly_cycles >= 114u) {
             cpu->ppu_ly_cycles = 0u;
