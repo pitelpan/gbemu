@@ -16,6 +16,13 @@ typedef enum {
     PPU_MODE_DRAWING  = 3
 } PpuMode;
 
+typedef enum {
+    PPU_PALETTE_DMG_GREEN = 0,
+    PPU_PALETTE_POCKET    = 1,
+    PPU_PALETTE_BW        = 2,
+    PPU_PALETTE_COUNT
+} PpuPalettePreset;
+
 typedef struct {
     uint8_t y;
     uint8_t x;
@@ -41,13 +48,14 @@ typedef struct PPU {
     uint8_t wx;   /* 0xFF4B */
 
     /* Εσωτερική κατάσταση PPU */
-    PpuMode  mode;
-    uint16_t dot_counter;
-    uint16_t mode3_end_dot;
-    bool     stat_irq_line;
-    uint8_t  window_line;
-    bool     wy_triggered;
-    bool     frame_ready;
+    PpuMode          mode;
+    uint16_t         dot_counter;
+    uint16_t         mode3_end_dot;
+    bool             stat_irq_line;
+    uint8_t          window_line;
+    bool             wy_triggered;
+    bool             frame_ready;
+    PpuPalettePreset palette_preset;
 
     PpuSprite scanline_sprites[10];
     uint8_t   scanline_sprite_count;
@@ -58,6 +66,7 @@ typedef struct PPU {
 
 void    ppu_init(PPU *ppu, MMU *mmu);
 void    ppu_tick(PPU *ppu);
+void    ppu_set_palette(PPU *ppu, PpuPalettePreset preset);
 
 uint8_t ppu_read(const PPU *ppu, uint16_t addr);
 void    ppu_write(PPU *ppu, uint16_t addr, uint8_t val);

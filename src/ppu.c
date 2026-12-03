@@ -2,13 +2,35 @@
 #include "mmu.h"
 #include <string.h>
 
-/* Κλασική DMG παλέτα 4 αποχρώσεων σε ARGB8888 */
-static const uint32_t DMG_PALETTE[4] = {
-    0xFFE0F8D0u, /* 0: Λευκό / ανοιχτό πράσινο */
-    0xFF88C070u, /* 1: Ανοιχτό γκρι / πράσινο */
-    0xFF346856u, /* 2: Σκούρο γκρι / πράσινο */
-    0xFF081820u  /* 3: Μαύρο / σκούρο πράσινο */
+/* 3 παλέτες 4 αποχρώσεων σε ARGB8888 (DMG Green, Game Boy Pocket, Crisp B&W) */
+static const uint32_t PALETTES[PPU_PALETTE_COUNT][4] = {
+    [PPU_PALETTE_DMG_GREEN] = {
+        0xFFE0F8D0u, /* 0: Λευκό / ανοιχτό πράσινο */
+        0xFF88C070u, /* 1: Ανοιχτό γκρι / πράσινο */
+        0xFF346856u, /* 2: Σκούρο γκρι / πράσινο */
+        0xFF081820u  /* 3: Μαύρο / σκούρο πράσινο */
+    },
+    [PPU_PALETTE_POCKET] = {
+        0xFFC4CFA1u, /* 0: Ανοιχτό λαδί-γκρι Pocket */
+        0xFF8B956Du, /* 1: Μεσαίο ανοιχτό Pocket */
+        0xFF4D533Cu, /* 2: Μεσαίο σκούρο Pocket */
+        0xFF1F1F1Fu  /* 3: Σκούρο ανθρακί Pocket */
+    },
+    [PPU_PALETTE_BW] = {
+        0xFFFFFFFFu, /* 0: Καθαρό λευκό */
+        0xFFAAAAAAu, /* 1: Ανοιχτό γκρι */
+        0xFF555555u, /* 2: Σκούρο γκρι */
+        0xFF000000u  /* 3: Καθαρό μαύρο */
+    }
 };
+
+static inline const uint32_t *ppu_active_palette(const PPU *ppu) {
+    int idx = (int)ppu->palette_preset;
+    if (idx < 0 || idx >= (int)PPU_PALETTE_COUNT) {
+        idx = (int)PPU_PALETTE_DMG_GREEN;
+    }
+    return PALETTES[idx];
+}
 
 static bool ppu_lcd_enabled(const PPU *ppu) {
     return (ppu->lcdc & 0x80u) != 0u;
@@ -77,6 +99,7 @@ static void ppu_render_scanline(PPU *ppu) {
         return;
     }
 
+    const uint32_t *pal_colors = ppu_active_palette(ppu);
     bool bg_win_enable  = (ppu->lcdc & 0x01u) != 0u;
     bool obj_enable     = (ppu->lcdc & 0x02u) != 0u;
     bool obj_tall       = (ppu->lcdc & 0x04u) != 0u;
@@ -176,7 +199,7 @@ static void ppu_render_scanline(PPU *ppu) {
             }
         }
 
-        ppu->framebuffer[(uint32_t)ppu->ly * PPU_SCREEN_WIDTH + x] = DMG_PALETTE[final_shade];
+        ppu->framebuffer[(uint32_t)ppu->ly * PPU_SCREEN_WIDTH + x] = pal_colors[final_shade];
     }
 
     if (win_on_line) {
@@ -228,7 +251,8 @@ static void ppu_step_dot(PPU *ppu) {
 
 void ppu_init(PPU *ppu, MMU *mmu) {
     memset(ppu, 0, sizeof(PPU));
-    ppu->mmu  = mmu;
+    ppu->mmu            = mmu;
+    ppu->palette_preset = PPU_PALETTE_DMG_GREEN;
 
     /* Post-Boot ROM DMG PPU registers (Pan Docs) */
     ppu->lcdc = 0x91u;
@@ -238,8 +262,25 @@ void ppu_init(PPU *ppu, MMU *mmu) {
     ppu->obp1 = 0xFFu;
     ppu->mode = PPU_MODE_VBLANK;
 
+    const uint32_t *pal_colors = ppu_active_palette(ppu);
     for (uint32_t i = 0u; i < PPU_SCREEN_WIDTH * PPU_SCREEN_HEIGHT; i++) {
-        ppu->framebuffer[i] = DMG_PALETTE[0];
+        ppu->framebuffer[i] = pal_colors[0];
+    }
+}
+
+void ppu_set_palette(PPU *ppu, PpuPalettePreset preset) {
+    if (!ppu) {
+        return;
+    }
+    if ((int)preset < 0 || preset >= PPU_PALETTE_COUNT) {
+        preset = PPU_PALETTE_DMG_GREEN;
+    }
+    ppu->palette_preset = preset;
+    if (!ppu_lcd_enabled(ppu)) {
+        const uint32_t *pal_colors = ppu_active_palette(ppu);
+        for (uint32_t i = 0u; i < PPU_SCREEN_WIDTH * PPU_SCREEN_HEIGHT; i++) {
+            ppu->framebuffer[i] = pal_colors[0];
+        }
     }
 }
 
@@ -288,8 +329,9 @@ void ppu_write(PPU *ppu, uint16_t addr, uint8_t val) {
                 ppu->wy_triggered          = false;
                 ppu->stat_irq_line         = false;
                 ppu->scanline_sprite_count = 0u;
+                const uint32_t *pal_colors = ppu_active_palette(ppu);
                 for (uint32_t i = 0u; i < PPU_SCREEN_WIDTH * PPU_SCREEN_HEIGHT; i++) {
-                    ppu->framebuffer[i] = DMG_PALETTE[0];
+                    ppu->framebuffer[i] = pal_colors[0];
                 }
             } else if (!was_enabled && now_enabled) {
                 ppu->ly           = 0u;

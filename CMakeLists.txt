@@ -17,6 +17,8 @@ add_executable(gbemu
     src/ppu.c
     src/apu.c
     src/joypad.c
+    src/gui.c
+    src/savestate.c
 )
 
 target_include_directories(gbemu PRIVATE ${SDL2_INCLUDE_DIRS})

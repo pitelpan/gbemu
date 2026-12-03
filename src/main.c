@@ -8,9 +8,11 @@
 #include "apu.h"
 #include "cartridge.h"
 #include "cpu.h"
+#include "gui.h"
 #include "joypad.h"
 #include "mmu.h"
 #include "ppu.h"
+#include "savestate.h"
 
 #define GB_WIDTH           160
 #define GB_HEIGHT          144
@@ -25,9 +27,23 @@ typedef struct {
     bool   passed;
 } SerialMonitor;
 
+typedef struct {
+    Cartridge     cart;
+    bool          cart_loaded;
+    char          rom_path[1024];
+    char          bootrom_path[1024];
+
+    MMU           mmu;
+    PPU           ppu;
+    APU           apu;
+    Joypad        joypad;
+    CPU           cpu;
+    SerialMonitor mon;
+} EmulatorSystem;
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [--bootrom <dmg_boot.bin>] [--headless] [--max-cycles <N>] [--dump-ppm <out.ppm>] <rom.gb>\n",
+            "Usage: %s [--bootrom <dmg_boot.bin>] [--headless] [--max-cycles <N>] [--dump-ppm <out.ppm>] [<rom.gb>]\n",
             prog);
 }
 
@@ -81,6 +97,47 @@ static bool write_ppm(const char *path, const uint32_t *fb) {
     }
     fclose(fp);
     return true;
+}
+
+static bool system_boot_or_reset(EmulatorSystem *sys, PpuPalettePreset pal) {
+    memset(&sys->mon, 0, sizeof(sys->mon));
+
+    mmu_init(&sys->mmu, sys->cart_loaded ? &sys->cart : NULL);
+    if (sys->bootrom_path[0] != '\0') {
+        if (!mmu_load_boot_rom(&sys->mmu, sys->bootrom_path)) {
+            return false;
+        }
+    }
+
+    ppu_init(&sys->ppu, &sys->mmu);
+    ppu_set_palette(&sys->ppu, pal);
+    apu_init(&sys->apu);
+    if (sys->mmu.boot_rom_active) {
+        memset(&sys->apu, 0, sizeof(sys->apu));
+        sys->apu.power = true;
+    }
+    joypad_init(&sys->joypad, &sys->mmu);
+    mmu_attach_ppu(&sys->mmu, &sys->ppu);
+    mmu_attach_apu(&sys->mmu, &sys->apu);
+    mmu_attach_joypad(&sys->mmu, &sys->joypad);
+    mmu_set_serial_callback(&sys->mmu, on_serial_byte, &sys->mon);
+    cpu_init(&sys->cpu, &sys->mmu);
+    return true;
+}
+
+static bool system_load_rom(EmulatorSystem *sys, const char *path, PpuPalettePreset pal) {
+    Cartridge new_cart;
+    if (!cartridge_load(&new_cart, path)) {
+        return false;
+    }
+    if (sys->cart_loaded) {
+        cartridge_save_ram(&sys->cart);
+        cartridge_unload(&sys->cart);
+    }
+    sys->cart        = new_cart;
+    sys->cart_loaded = true;
+    snprintf(sys->rom_path, sizeof(sys->rom_path), "%s", path);
+    return system_boot_or_reset(sys, pal);
 }
 
 static bool check_blargg_mem_output(const MMU *mmu, bool *mem_running, SerialMonitor *mon) {
@@ -142,41 +199,53 @@ static void handle_sdl_key(Joypad *jp, SDL_Keycode key, bool pressed) {
     }
 }
 
-static int run_headless(CPU *cpu, PPU *ppu, APU *apu, SerialMonitor *mon,
-                        uint64_t max_cycles, const char *dump_ppm) {
+static void handle_gamepad_button(Joypad *jp, uint8_t btn, bool pressed) {
+    switch (btn) {
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: joypad_set_button(jp, JOYPAD_RIGHT, pressed);  break;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  joypad_set_button(jp, JOYPAD_LEFT, pressed);   break;
+        case SDL_CONTROLLER_BUTTON_DPAD_UP:    joypad_set_button(jp, JOYPAD_UP, pressed);     break;
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  joypad_set_button(jp, JOYPAD_DOWN, pressed);   break;
+        case SDL_CONTROLLER_BUTTON_A:          joypad_set_button(jp, JOYPAD_A, pressed);      break;
+        case SDL_CONTROLLER_BUTTON_B:
+        case SDL_CONTROLLER_BUTTON_X:          joypad_set_button(jp, JOYPAD_B, pressed);      break;
+        case SDL_CONTROLLER_BUTTON_START:      joypad_set_button(jp, JOYPAD_START, pressed);  break;
+        case SDL_CONTROLLER_BUTTON_BACK:       joypad_set_button(jp, JOYPAD_SELECT, pressed); break;
+        default: break;
+    }
+}
+
+static int run_headless(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_ppm) {
     bool mem_running = false;
     bool serial_active = false;
 
-    while (!mon->done && (max_cycles == 0u || cpu->m_cycles < max_cycles)) {
-        size_t prev_len = mon->len;
-        int cycles = cpu_step(cpu);
+    while (!sys->mon.done && (max_cycles == 0u || sys->cpu.m_cycles < max_cycles)) {
+        size_t prev_len = sys->mon.len;
+        int cycles = cpu_step(&sys->cpu);
         if (cycles < 0) {
             return 1;
         }
-        if (apu) {
-            apu->out_count = 0u;
-        }
-        if (mon->len != prev_len) {
+        sys->apu.out_count = 0u;
+        if (sys->mon.len != prev_len) {
             serial_active = true;
         }
-        if (!mon->done && !serial_active) {
-            check_blargg_mem_output(cpu->mmu, &mem_running, mon);
+        if (!sys->mon.done && !serial_active) {
+            check_blargg_mem_output(sys->cpu.mmu, &mem_running, &sys->mon);
         }
     }
 
     if (dump_ppm) {
-        if (!write_ppm(dump_ppm, ppu->framebuffer)) {
+        if (!write_ppm(dump_ppm, sys->ppu.framebuffer)) {
             fprintf(stderr, "Failed to write PPM: %s\n", dump_ppm);
             return 1;
         }
         printf("Saved framebuffer to %s (%llu M-cycles)\n",
-               dump_ppm, (unsigned long long)cpu->m_cycles);
+               dump_ppm, (unsigned long long)sys->cpu.m_cycles);
         return 0;
     }
 
-    if (mon->done) {
+    if (sys->mon.done) {
         putchar('\n');
-        return mon->passed ? 0 : 1;
+        return sys->mon.passed ? 0 : 1;
     }
 
     fprintf(stderr, "\nReached max_cycles (%llu) without Passed/Failed in Serial output.\n",
@@ -184,28 +253,57 @@ static int run_headless(CPU *cpu, PPU *ppu, APU *apu, SerialMonitor *mon,
     return 1;
 }
 
-static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
-                   uint64_t max_cycles, const char *dump_ppm) {
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
+static void trigger_save_state(EmulatorSystem *sys, GuiState *gui) {
+    if (!sys->cart_loaded) {
+        gui_show_toast(gui, "NO ROM LOADED");
+        return;
+    }
+    char path[1200];
+    savestate_build_path(&sys->cart, gui->state_slot, path, sizeof(path));
+    if (savestate_save(path, &sys->cpu, &sys->mmu, &sys->ppu, &sys->apu, &sys->joypad, &sys->cart)) {
+        gui_show_toast(gui, "SAVED SLOT %d", gui->state_slot);
+    } else {
+        gui_show_toast(gui, "SAVE FAILED");
+    }
+}
+
+static void trigger_load_state(EmulatorSystem *sys, GuiState *gui) {
+    if (!sys->cart_loaded) {
+        gui_show_toast(gui, "NO ROM LOADED");
+        return;
+    }
+    char path[1200];
+    savestate_build_path(&sys->cart, gui->state_slot, path, sizeof(path));
+    if (savestate_load(path, &sys->cpu, &sys->mmu, &sys->ppu, &sys->apu, &sys->joypad, &sys->cart)) {
+        gui_show_toast(gui, "LOADED SLOT %d", gui->state_slot);
+    } else {
+        gui_show_toast(gui, "NO STATE IN SLOT %d", gui->state_slot);
+    }
+}
+
+static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_ppm) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         fprintf(stderr, "SDL_Init unavailable (%s), falling back to headless mode.\n",
                 SDL_GetError());
-        return run_headless(cpu, ppu, apu, mon, max_cycles, dump_ppm);
+        return run_headless(sys, max_cycles, dump_ppm);
     }
 
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+
     SDL_Window *window = SDL_CreateWindow(
-        "GB Emulator (DMG)",
+        "GB Emulator (DMG) - F1: Menu",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         GB_WIDTH * SCALE,
         GB_HEIGHT * SCALE,
-        SDL_WINDOW_SHOWN
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
     );
 
     if (!window) {
         fprintf(stderr, "SDL_CreateWindow unavailable (%s), falling back to headless mode.\n",
                 SDL_GetError());
         SDL_Quit();
-        return run_headless(cpu, ppu, apu, mon, max_cycles, dump_ppm);
+        return run_headless(sys, max_cycles, dump_ppm);
     }
 
     SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
@@ -218,6 +316,8 @@ static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
         SDL_Quit();
         return 1;
     }
+
+    SDL_RenderSetLogicalSize(renderer, GB_WIDTH, GB_HEIGHT);
 
     SDL_Texture *texture = SDL_CreateTexture(
         renderer,
@@ -234,6 +334,14 @@ static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
         return 1;
     }
 
+    SDL_GameController *pad = NULL;
+    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        if (SDL_IsGameController(i)) {
+            pad = SDL_GameControllerOpen(i);
+            break;
+        }
+    }
+
     SDL_AudioSpec want;
     memset(&want, 0, sizeof(want));
     want.freq     = (int)APU_SAMPLE_RATE;
@@ -245,11 +353,21 @@ static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
         SDL_PauseAudioDevice(audio_dev, 0);
     }
 
+    GuiState gui;
+    gui_init(&gui, PPU_PALETTE_DMG_GREEN);
+    if (!sys->cart_loaded) {
+        gui_open_browser(&gui, GUI_BROWSE_ROM);
+    } else {
+        gui_show_toast(&gui, "F1: MENU  F5: SAVE  F8: LOAD");
+    }
+
     const double freq = (double)SDL_GetPerformanceFrequency();
     const double target_frame_ticks = freq / DMG_FPS;
     uint64_t next_frame_ticks = SDL_GetPerformanceCounter();
 
     bool running = true;
+    bool fullscreen = false;
+    bool tab_fast_forward = false;
     int exit_code = 0;
     SDL_Event event;
 
@@ -257,47 +375,120 @@ static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) {
                 running = false;
+            } else if (event.type == SDL_CONTROLLERDEVICEADDED && !pad) {
+                pad = SDL_GameControllerOpen(event.cdevice.which);
+            } else if (event.type == SDL_CONTROLLERDEVICEREMOVED && pad) {
+                SDL_GameControllerClose(pad);
+                pad = NULL;
+            } else if (event.type == SDL_CONTROLLERBUTTONDOWN && !gui_is_active(&gui)) {
+                handle_gamepad_button(&sys->joypad, event.cbutton.button, true);
+            } else if (event.type == SDL_CONTROLLERBUTTONUP && !gui_is_active(&gui)) {
+                handle_gamepad_button(&sys->joypad, event.cbutton.button, false);
             } else if (event.type == SDL_KEYDOWN && event.key.repeat == 0) {
-                if (event.key.keysym.sym == SDLK_ESCAPE) {
-                    running = false;
+                SDL_Keycode sym = event.key.keysym.sym;
+                bool alt = (event.key.keysym.mod & KMOD_ALT) != 0;
+
+                if (alt && (sym == SDLK_RETURN || sym == SDLK_KP_ENTER)) {
+                    fullscreen = !fullscreen;
+                    SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                    continue;
+                }
+
+                if (gui_is_active(&gui)) {
+                    GuiAction act = gui_handle_key(&gui, sym);
+                    ppu_set_palette(&sys->ppu, gui.palette);
+                    if (act == GUI_ACTION_QUIT) {
+                        running = false;
+                    } else if (act == GUI_ACTION_RESET) {
+                        system_boot_or_reset(sys, gui.palette);
+                        gui_show_toast(&gui, "SYSTEM RESET");
+                    } else if (act == GUI_ACTION_SAVE_STATE) {
+                        trigger_save_state(sys, &gui);
+                    } else if (act == GUI_ACTION_LOAD_STATE) {
+                        trigger_load_state(sys, &gui);
+                    } else if (act == GUI_ACTION_LOAD_ROM_FILE) {
+                        if (system_load_rom(sys, gui.selected_path, gui.palette)) {
+                            gui_show_toast(&gui, "LOADED: %s", sys->cart.title);
+                        } else {
+                            gui_show_toast(&gui, "FAILED TO LOAD ROM");
+                        }
+                    } else if (act == GUI_ACTION_LOAD_BOOTROM_FILE) {
+                        snprintf(sys->bootrom_path, sizeof(sys->bootrom_path), "%s", gui.selected_path);
+                        if (system_boot_or_reset(sys, gui.palette)) {
+                            gui_show_toast(&gui, "BOOT ROM LOADED");
+                        } else {
+                            sys->bootrom_path[0] = '\0';
+                            gui_show_toast(&gui, "INVALID BOOT ROM");
+                        }
+                    }
+                    next_frame_ticks = SDL_GetPerformanceCounter();
                 } else {
-                    handle_sdl_key(jp, event.key.keysym.sym, true);
+                    if (sym == SDLK_ESCAPE) {
+                        running = false;
+                    } else if (sym == SDLK_F1) {
+                        gui_open_menu(&gui);
+                    } else if (sym == SDLK_F5) {
+                        trigger_save_state(sys, &gui);
+                    } else if (sym == SDLK_F8) {
+                        trigger_load_state(sys, &gui);
+                    } else if (sym == SDLK_TAB) {
+                        tab_fast_forward = true;
+                    } else if (sym == SDLK_m) {
+                        gui.muted = !gui.muted;
+                        gui_show_toast(&gui, gui.muted ? "AUDIO MUTED" : "AUDIO ON");
+                    } else {
+                        handle_sdl_key(&sys->joypad, sym, true);
+                    }
                 }
             } else if (event.type == SDL_KEYUP) {
-                handle_sdl_key(jp, event.key.keysym.sym, false);
+                if (event.key.keysym.sym == SDLK_TAB) {
+                    tab_fast_forward = false;
+                } else if (!gui_is_active(&gui)) {
+                    handle_sdl_key(&sys->joypad, event.key.keysym.sym, false);
+                }
             }
         }
 
-        int frame_cycles = 0;
-        ppu->frame_ready = false;
-        while (frame_cycles < M_CYCLES_PER_FRAME && !ppu->frame_ready) {
-            if (max_cycles != 0u && cpu->m_cycles >= max_cycles) {
-                running = false;
-                break;
+        int speed = tab_fast_forward ? 4 : gui.speed_multiplier;
+        if (sys->cart_loaded && !gui_is_active(&gui)) {
+            for (int f = 0; f < speed && running; f++) {
+                int frame_cycles = 0;
+                sys->ppu.frame_ready = false;
+                while (frame_cycles < M_CYCLES_PER_FRAME && !sys->ppu.frame_ready) {
+                    if (max_cycles != 0u && sys->cpu.m_cycles >= max_cycles) {
+                        running = false;
+                        break;
+                    }
+                    int step_cycles = cpu_step(&sys->cpu);
+                    if (step_cycles < 0) {
+                        exit_code = 1;
+                        running = false;
+                        break;
+                    }
+                    frame_cycles += step_cycles;
+                }
+
+                if (audio_dev != 0 && sys->apu.out_count > 0u) {
+                    if (!gui.muted && speed == 1) {
+                        uint32_t max_queued_bytes = (uint32_t)(APU_SAMPLE_RATE * 2u * sizeof(float) / 10u);
+                        if (SDL_GetQueuedAudioSize(audio_dev) < max_queued_bytes) {
+                            SDL_QueueAudio(audio_dev, sys->apu.out_buf,
+                                           (uint32_t)(sys->apu.out_count * sizeof(float)));
+                        }
+                    }
+                    sys->apu.out_count = 0u;
+                }
             }
-            int step_cycles = cpu_step(cpu);
-            if (step_cycles < 0) {
-                exit_code = 1;
-                running = false;
-                break;
-            }
-            frame_cycles += step_cycles;
         }
 
-        if (audio_dev != 0 && apu->out_count > 0u) {
-            uint32_t max_queued_bytes = (uint32_t)(APU_SAMPLE_RATE * 2u * sizeof(float) / 10u);
-            if (SDL_GetQueuedAudioSize(audio_dev) < max_queued_bytes) {
-                SDL_QueueAudio(audio_dev, apu->out_buf, (uint32_t)(apu->out_count * sizeof(float)));
-            }
-            apu->out_count = 0u;
-        }
-
-        SDL_UpdateTexture(texture, NULL, ppu->framebuffer, GB_WIDTH * (int)sizeof(uint32_t));
+        SDL_UpdateTexture(texture, NULL, sys->ppu.framebuffer, GB_WIDTH * (int)sizeof(uint32_t));
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderClear(renderer);
         SDL_RenderCopy(renderer, texture, NULL, NULL);
+        gui_render(&gui, renderer, GB_WIDTH, GB_HEIGHT,
+                   sys->cart_loaded ? sys->cart.title : "NO ROM");
         SDL_RenderPresent(renderer);
 
-        /* Κλείδωμα στα 59.7275 FPS */
         next_frame_ticks += (uint64_t)target_frame_ticks;
         uint64_t now = SDL_GetPerformanceCounter();
         if (next_frame_ticks > now) {
@@ -306,17 +497,19 @@ static int run_sdl(CPU *cpu, PPU *ppu, APU *apu, Joypad *jp, SerialMonitor *mon,
                 SDL_Delay((uint32_t)(remaining_ms - 1.0));
             }
             while (SDL_GetPerformanceCounter() < next_frame_ticks) {
-                /* spin για ακρίβεια υπο-χιλιοστού */
             }
         } else {
             next_frame_ticks = now;
         }
     }
 
-    if (dump_ppm) {
-        (void)write_ppm(dump_ppm, ppu->framebuffer);
+    if (dump_ppm && sys->cart_loaded) {
+        (void)write_ppm(dump_ppm, sys->ppu.framebuffer);
     }
 
+    if (pad) {
+        SDL_GameControllerClose(pad);
+    }
     if (audio_dev != 0) {
         SDL_CloseAudioDevice(audio_dev);
     }
@@ -355,60 +548,38 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    if (!rom_path) {
-        print_usage(argv[0]);
-        return 1;
-    }
+    static EmulatorSystem sys;
+    memset(&sys, 0, sizeof(sys));
 
-    Cartridge cart;
-    if (!cartridge_load(&cart, rom_path)) {
-        fprintf(stderr, "Failed to load ROM: %s\n", rom_path);
-        return 1;
-    }
-
-    printf("Loaded ROM: %s | Title: \"%s\" | Type: 0x%02X | Size: %zu KB\n",
-           rom_path, cart.title, cart.cart_type, cart.rom_size / 1024u);
-
-    MMU mmu;
-    PPU ppu;
-    APU apu;
-    Joypad joypad;
-    CPU cpu;
-    SerialMonitor mon;
-    memset(&mon, 0, sizeof(mon));
-
-    mmu_init(&mmu, &cart);
     if (bootrom_path) {
-        if (!mmu_load_boot_rom(&mmu, bootrom_path)) {
-            fprintf(stderr, "Failed to load Boot ROM (must be 256 bytes): %s\n", bootrom_path);
-            cartridge_unload(&cart);
+        snprintf(sys.bootrom_path, sizeof(sys.bootrom_path), "%s", bootrom_path);
+    }
+
+    if (rom_path) {
+        if (!system_load_rom(&sys, rom_path, PPU_PALETTE_DMG_GREEN)) {
+            fprintf(stderr, "Failed to load ROM: %s\n", rom_path);
             return 1;
         }
-        printf("Loaded DMG Boot ROM: %s\n", bootrom_path);
+        printf("Loaded ROM: %s | Title: \"%s\" | Type: 0x%02X | Size: %zu KB\n",
+               rom_path, sys.cart.title, sys.cart.cart_type, sys.cart.rom_size / 1024u);
+    } else if (headless) {
+        print_usage(argv[0]);
+        return 1;
+    } else {
+        system_boot_or_reset(&sys, PPU_PALETTE_DMG_GREEN);
     }
-
-    ppu_init(&ppu, &mmu);
-    apu_init(&apu);
-    if (mmu.boot_rom_active) {
-        memset(&apu, 0, sizeof(apu));
-        apu.power = true;
-    }
-    joypad_init(&joypad, &mmu);
-    mmu_attach_ppu(&mmu, &ppu);
-    mmu_attach_apu(&mmu, &apu);
-    mmu_attach_joypad(&mmu, &joypad);
-    mmu_set_serial_callback(&mmu, on_serial_byte, &mon);
-    cpu_init(&cpu, &mmu);
 
     if (!headless && !has_display_env()) {
         headless = true;
     }
 
     int status = headless
-        ? run_headless(&cpu, &ppu, &apu, &mon, max_cycles, dump_ppm)
-        : run_sdl(&cpu, &ppu, &apu, &joypad, &mon, max_cycles, dump_ppm);
+        ? run_headless(&sys, max_cycles, dump_ppm)
+        : run_sdl(&sys, max_cycles, dump_ppm);
 
-    cartridge_save_ram(&cart);
-    cartridge_unload(&cart);
+    if (sys.cart_loaded) {
+        cartridge_save_ram(&sys.cart);
+        cartridge_unload(&sys.cart);
+    }
     return status;
 }
