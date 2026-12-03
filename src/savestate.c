@@ -149,7 +149,7 @@ bool savestate_load(const char *path,
     mmu->serial_ctx     = ser_ctx;
     ppu->mmu            = mmu;
     ppu->palette_preset = pal;
-    apu->out_count      = 0u;
+    apu_ring_clear(apu);
 
     return true;
 }

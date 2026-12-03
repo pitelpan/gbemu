@@ -105,7 +105,7 @@ static bool has_valid_ext(const char *name, GuiBrowseTarget target) {
     ext[i] = '\0';
 
     if (target == GUI_BROWSE_BOOTROM) {
-        return strcmp(ext, ".bin") == 0 || strcmp(ext, ".rom") == 0;
+        return strcmp(ext, ".bin") == 0 || strcmp(ext, ".rom") == 0 || strcmp(ext, ".gb") == 0;
     }
     return strcmp(ext, ".gb") == 0 || strcmp(ext, ".gbc") == 0;
 }
@@ -433,7 +433,7 @@ void gui_render(const GuiState *gui, SDL_Renderer *renderer,
 
     if (gui->screen == GUI_SCREEN_FILE_BROWSER) {
         const char *hdr = (gui->browse_target == GUI_BROWSE_BOOTROM)
-            ? "SELECT BOOT ROM (.BIN)"
+            ? "SELECT BOOT ROM"
             : "SELECT ROM (.GB/.GBC)";
         draw_text(renderer, 11, 10, hdr, 1, accent);
 

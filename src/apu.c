@@ -25,9 +25,76 @@ static const uint8_t READ_MASKS[0x30] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+uint32_t apu_ring_available(const APU *apu) {
+    uint32_t w = atomic_load_explicit(&apu->ring_write, memory_order_acquire);
+    uint32_t r = atomic_load_explicit(&apu->ring_read, memory_order_acquire);
+    return (w - r) & (APU_RING_SIZE - 1u);
+}
+
+void apu_ring_clear(APU *apu) {
+    atomic_store_explicit(&apu->ring_read, 0u, memory_order_release);
+    atomic_store_explicit(&apu->ring_write, 0u, memory_order_release);
+    apu->last_left  = 0.0f;
+    apu->last_right = 0.0f;
+    apu->sum_left   = 0.0;
+    apu->sum_right  = 0.0;
+    apu->sum_count  = 0u;
+}
+
+static void apu_ring_push(APU *apu, float left, float right) {
+    uint32_t w = atomic_load_explicit(&apu->ring_write, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&apu->ring_read, memory_order_acquire);
+    uint32_t avail = (w - r) & (APU_RING_SIZE - 1u);
+
+    /* Αν γεμίσει εντελώς (π.χ. σε fast-forward), πετάμε το παλαιότερο stereo pair */
+    if (avail + 2u >= APU_RING_SIZE) {
+        return;
+    }
+
+    apu->ring_buf[w] = left;
+    w = (w + 1u) & (APU_RING_SIZE - 1u);
+    apu->ring_buf[w] = right;
+    w = (w + 1u) & (APU_RING_SIZE - 1u);
+
+    atomic_store_explicit(&apu->ring_write, w, memory_order_release);
+}
+
+void apu_ring_pop(APU *apu, float *dst, size_t float_count) {
+    uint32_t r = atomic_load_explicit(&apu->ring_read, memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&apu->ring_write, memory_order_acquire);
+    uint32_t avail = (w - r) & (APU_RING_SIZE - 1u);
+
+    for (size_t i = 0; i < float_count; i += 2u) {
+        if (avail >= 2u) {
+            float l = apu->ring_buf[r];
+            r = (r + 1u) & (APU_RING_SIZE - 1u);
+            float r_samp = apu->ring_buf[r];
+            r = (r + 1u) & (APU_RING_SIZE - 1u);
+            avail -= 2u;
+
+            apu->last_left  = l;
+            apu->last_right = r_samp;
+            dst[i]      = apu->muted ? 0.0f : l;
+            dst[i + 1u] = apu->muted ? 0.0f : r_samp;
+        } else {
+            /* Ομαλό decay προς 0 σε στιγμιαίο underrun για αποφυγή κλικ/βόμβου */
+            apu->last_left  *= 0.98f;
+            apu->last_right *= 0.98f;
+            dst[i]      = apu->muted ? 0.0f : apu->last_left;
+            dst[i + 1u] = apu->muted ? 0.0f : apu->last_right;
+        }
+    }
+
+    atomic_store_explicit(&apu->ring_read, r, memory_order_release);
+}
+
 void apu_init(APU *apu) {
     memset(apu, 0, sizeof(APU));
-    apu->power = true;
+    atomic_init(&apu->ring_read, 0u);
+    atomic_init(&apu->ring_write, 0u);
+
+    apu->power        = true;
+    apu->dynamic_rate = (double)APU_SAMPLE_RATE;
 
     /* Post-Boot ROM τιμές ήχου */
     apu->regs[0x00] = 0x80; /* NR10 */
@@ -111,7 +178,6 @@ static void apu_clock_sweep(APU *apu) {
 }
 
 static void apu_clock_envelope(APU *apu) {
-    /* Channel 1 Envelope */
     uint8_t period1 = apu->regs[0x02] & 0x07u;
     if (period1 != 0u) {
         if (apu->ch1_env_timer > 0u) apu->ch1_env_timer--;
@@ -122,7 +188,6 @@ static void apu_clock_envelope(APU *apu) {
         }
     }
 
-    /* Channel 2 Envelope */
     uint8_t period2 = apu->regs[0x07] & 0x07u;
     if (period2 != 0u) {
         if (apu->ch2_env_timer > 0u) apu->ch2_env_timer--;
@@ -133,7 +198,6 @@ static void apu_clock_envelope(APU *apu) {
         }
     }
 
-    /* Channel 4 Envelope */
     uint8_t period4 = apu->regs[0x11] & 0x07u;
     if (period4 != 0u) {
         if (apu->ch4_env_timer > 0u) apu->ch4_env_timer--;
@@ -193,65 +257,76 @@ static void apu_step_tcycle(APU *apu) {
         }
     }
 
-    /* Sample generation στα 44100 Hz */
-    apu->sample_accum += (double)APU_SAMPLE_RATE;
+    /* Υπολογισμός στιγμιαίου δείγματος σε κάθε T-cycle (4.194304 MHz) για antialiasing */
+    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+
+    if (apu->power) {
+        if (apu->ch1_enabled && apu->ch1_dac) {
+            uint8_t duty = (uint8_t)((apu->regs[0x01] >> 6) & 0x03u);
+            uint8_t out = DUTY_TABLE[duty][apu->ch1_duty_pos] ? apu->ch1_vol : 0u;
+            s1 = (out / 7.5f) - 1.0f;
+        }
+        if (apu->ch2_enabled && apu->ch2_dac) {
+            uint8_t duty = (uint8_t)((apu->regs[0x06] >> 6) & 0x03u);
+            uint8_t out = DUTY_TABLE[duty][apu->ch2_duty_pos] ? apu->ch2_vol : 0u;
+            s2 = (out / 7.5f) - 1.0f;
+        }
+        if (apu->ch3_enabled && apu->ch3_dac) {
+            uint8_t byte = apu->regs[0x20 + (apu->ch3_pos >> 1)];
+            uint8_t nibble = (apu->ch3_pos & 1u) ? (byte & 0x0Fu) : (uint8_t)(byte >> 4);
+            uint8_t shift_code = (uint8_t)((apu->regs[0x0C] >> 5) & 0x03u);
+            uint8_t shifted = (shift_code == 0u) ? 0u : (uint8_t)(nibble >> (shift_code - 1u));
+            s3 = (shifted / 7.5f) - 1.0f;
+        }
+        if (apu->ch4_enabled && apu->ch4_dac) {
+            uint8_t out = (!(apu->ch4_lfsr & 1u)) ? apu->ch4_vol : 0u;
+            s4 = (out / 7.5f) - 1.0f;
+        }
+    }
+
+    uint8_t nr51 = apu->regs[0x15];
+    float left = 0.0f, right = 0.0f;
+    if (nr51 & 0x10u) left  += s1;
+    if (nr51 & 0x20u) left  += s2;
+    if (nr51 & 0x40u) left  += s3;
+    if (nr51 & 0x80u) left  += s4;
+    if (nr51 & 0x01u) right += s1;
+    if (nr51 & 0x02u) right += s2;
+    if (nr51 & 0x04u) right += s3;
+    if (nr51 & 0x08u) right += s4;
+
+    uint8_t nr50 = apu->regs[0x14];
+    float left_vol  = (float)(((nr50 >> 4) & 0x07u) + 1u) / 8.0f;
+    float right_vol = (float)((nr50 & 0x07u) + 1u) / 8.0f;
+
+    left  = (left  / 4.0f) * left_vol;
+    right = (right / 4.0f) * right_vol;
+
+    /* Αυθεντικό DMG RC High-Pass Filter στα 4.194304 MHz */
+    float out_l = left  - apu->cap_left;
+    apu->cap_left  = left  - out_l * 0.999958f;
+    float out_r = right - apu->cap_right;
+    apu->cap_right = right - out_r * 0.999958f;
+
+    /* Συσσώρευση για Box-Filter Downsampling */
+    apu->sum_left  += (double)out_l;
+    apu->sum_right += (double)out_r;
+    apu->sum_count++;
+
+    /* Εξαγωγή sample με Dynamic Rate Control */
+    double rate = (apu->dynamic_rate > 0.0) ? apu->dynamic_rate : (double)APU_SAMPLE_RATE;
+    apu->sample_accum += rate;
     if (apu->sample_accum >= DMG_CPU_HZ) {
         apu->sample_accum -= DMG_CPU_HZ;
 
-        float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+        float avg_l = (apu->sum_count > 0u) ? (float)(apu->sum_left  / (double)apu->sum_count) : 0.0f;
+        float avg_r = (apu->sum_count > 0u) ? (float)(apu->sum_right / (double)apu->sum_count) : 0.0f;
 
-        if (apu->power) {
-            if (apu->ch1_enabled && apu->ch1_dac) {
-                uint8_t duty = (uint8_t)((apu->regs[0x01] >> 6) & 0x03u);
-                uint8_t out = DUTY_TABLE[duty][apu->ch1_duty_pos] ? apu->ch1_vol : 0u;
-                s1 = (out / 7.5f) - 1.0f;
-            }
-            if (apu->ch2_enabled && apu->ch2_dac) {
-                uint8_t duty = (uint8_t)((apu->regs[0x06] >> 6) & 0x03u);
-                uint8_t out = DUTY_TABLE[duty][apu->ch2_duty_pos] ? apu->ch2_vol : 0u;
-                s2 = (out / 7.5f) - 1.0f;
-            }
-            if (apu->ch3_enabled && apu->ch3_dac) {
-                uint8_t byte = apu->regs[0x20 + (apu->ch3_pos >> 1)];
-                uint8_t nibble = (apu->ch3_pos & 1u) ? (byte & 0x0Fu) : (uint8_t)(byte >> 4);
-                uint8_t shift_code = (uint8_t)((apu->regs[0x0C] >> 5) & 0x03u);
-                uint8_t shifted = (shift_code == 0u) ? 0u : (uint8_t)(nibble >> (shift_code - 1u));
-                s3 = (shifted / 7.5f) - 1.0f;
-            }
-            if (apu->ch4_enabled && apu->ch4_dac) {
-                uint8_t out = (!(apu->ch4_lfsr & 1u)) ? apu->ch4_vol : 0u;
-                s4 = (out / 7.5f) - 1.0f;
-            }
-        }
+        apu->sum_left  = 0.0;
+        apu->sum_right = 0.0;
+        apu->sum_count = 0u;
 
-        uint8_t nr51 = apu->regs[0x15];
-        float left = 0.0f, right = 0.0f;
-        if (nr51 & 0x10u) left  += s1;
-        if (nr51 & 0x20u) left  += s2;
-        if (nr51 & 0x40u) left  += s3;
-        if (nr51 & 0x80u) left  += s4;
-        if (nr51 & 0x01u) right += s1;
-        if (nr51 & 0x02u) right += s2;
-        if (nr51 & 0x04u) right += s3;
-        if (nr51 & 0x08u) right += s4;
-
-        uint8_t nr50 = apu->regs[0x14];
-        float left_vol  = (float)(((nr50 >> 4) & 0x07u) + 1u) / 8.0f;
-        float right_vol = (float)((nr50 & 0x07u) + 1u) / 8.0f;
-
-        left  = (left  / 4.0f) * left_vol;
-        right = (right / 4.0f) * right_vol;
-
-        /* DMG High-Pass Filter */
-        float out_l = left  - apu->cap_left;
-        apu->cap_left  = left  - out_l * 0.996f;
-        float out_r = right - apu->cap_right;
-        apu->cap_right = right - out_r * 0.996f;
-
-        if (apu->out_count + 2u <= 4096u) {
-            apu->out_buf[apu->out_count++] = out_l * 0.35f;
-            apu->out_buf[apu->out_count++] = out_r * 0.35f;
-        }
+        apu_ring_push(apu, avg_l * 0.40f, avg_r * 0.40f);
     }
 }
 
@@ -284,11 +359,10 @@ void apu_write(APU *apu, uint16_t addr, uint8_t val) {
     }
     uint8_t idx = (uint8_t)(addr - 0xFF10u);
 
-    /* NR52 Master Power Control */
     if (addr == 0xFF26u) {
         bool new_power = (val & 0x80u) != 0u;
         if (!new_power && apu->power) {
-            memset(apu->regs, 0, 0x20u); /* Wave RAM 0xFF30-0xFF3F διατηρείται */
+            memset(apu->regs, 0, 0x20u);
             apu->ch1_enabled = apu->ch2_enabled = apu->ch3_enabled = apu->ch4_enabled = false;
         } else if (new_power && !apu->power) {
             apu->fs_step = 0u;
@@ -297,7 +371,6 @@ void apu_write(APU *apu, uint16_t addr, uint8_t val) {
         return;
     }
 
-    /* Όταν το APU είναι κλειστό, επιτρέπεται εγγραφή μόνο στη Wave RAM (0xFF30-0xFF3F) */
     if (!apu->power && addr < 0xFF30u) {
         return;
     }
@@ -305,17 +378,17 @@ void apu_write(APU *apu, uint16_t addr, uint8_t val) {
     apu->regs[idx] = val;
 
     switch (addr) {
-        case 0xFF11u: /* NR11 */
+        case 0xFF11u:
             apu->ch1_length = (uint8_t)(64u - (val & 0x3Fu));
             break;
-        case 0xFF12u: /* NR12 */
+        case 0xFF12u:
             apu->ch1_dac = (val & 0xF8u) != 0u;
             if (!apu->ch1_dac) apu->ch1_enabled = false;
             break;
-        case 0xFF13u: /* NR13 */
+        case 0xFF13u:
             apu->ch1_freq = (uint16_t)((apu->ch1_freq & 0x0700u) | val);
             break;
-        case 0xFF14u: /* NR14 */
+        case 0xFF14u:
             apu->ch1_freq = (uint16_t)((apu->ch1_freq & 0x00FFu) | (((uint16_t)(val & 0x07u)) << 8));
             if (val & 0x80u) {
                 if (apu->ch1_length == 0u) apu->ch1_length = 64u;
@@ -332,17 +405,17 @@ void apu_write(APU *apu, uint16_t addr, uint8_t val) {
             }
             break;
 
-        case 0xFF16u: /* NR21 */
+        case 0xFF16u:
             apu->ch2_length = (uint8_t)(64u - (val & 0x3Fu));
             break;
-        case 0xFF17u: /* NR22 */
+        case 0xFF17u:
             apu->ch2_dac = (val & 0xF8u) != 0u;
             if (!apu->ch2_dac) apu->ch2_enabled = false;
             break;
-        case 0xFF18u: /* NR23 */
+        case 0xFF18u:
             apu->ch2_freq = (uint16_t)((apu->ch2_freq & 0x0700u) | val);
             break;
-        case 0xFF19u: /* NR24 */
+        case 0xFF19u:
             apu->ch2_freq = (uint16_t)((apu->ch2_freq & 0x00FFu) | (((uint16_t)(val & 0x07u)) << 8));
             if (val & 0x80u) {
                 if (apu->ch2_length == 0u) apu->ch2_length = 64u;
@@ -353,17 +426,17 @@ void apu_write(APU *apu, uint16_t addr, uint8_t val) {
             }
             break;
 
-        case 0xFF1Au: /* NR30 */
+        case 0xFF1Au:
             apu->ch3_dac = (val & 0x80u) != 0u;
             if (!apu->ch3_dac) apu->ch3_enabled = false;
             break;
-        case 0xFF1Bu: /* NR31 */
+        case 0xFF1Bu:
             apu->ch3_length = (uint16_t)(256u - val);
             break;
-        case 0xFF1Du: /* NR33 */
+        case 0xFF1Du:
             apu->ch3_freq = (uint16_t)((apu->ch3_freq & 0x0700u) | val);
             break;
-        case 0xFF1Eu: /* NR34 */
+        case 0xFF1Eu:
             apu->ch3_freq = (uint16_t)((apu->ch3_freq & 0x00FFu) | (((uint16_t)(val & 0x07u)) << 8));
             if (val & 0x80u) {
                 if (apu->ch3_length == 0u) apu->ch3_length = 256u;
@@ -373,14 +446,14 @@ void apu_write(APU *apu, uint16_t addr, uint8_t val) {
             }
             break;
 
-        case 0xFF20u: /* NR41 */
+        case 0xFF20u:
             apu->ch4_length = (uint8_t)(64u - (val & 0x3Fu));
             break;
-        case 0xFF21u: /* NR42 */
+        case 0xFF21u:
             apu->ch4_dac = (val & 0xF8u) != 0u;
             if (!apu->ch4_dac) apu->ch4_enabled = false;
             break;
-        case 0xFF23u: /* NR44 */
+        case 0xFF23u:
             if (val & 0x80u) {
                 if (apu->ch4_length == 0u) apu->ch4_length = 64u;
                 apu->ch4_timer = ch4_period_tcycles(apu->regs[0x12]);

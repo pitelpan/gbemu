@@ -1,3 +1,4 @@
+#include "bootrom_dmg.h"
 #include "mmu.h"
 #include "ppu.h"
 #include "joypad.h"
@@ -28,6 +29,13 @@ void mmu_init(MMU *mmu, Cartridge *cart) {
     mmu->cart      = cart;
     mmu->vram_bank = 0u;
     mmu->wram_bank = 1u;
+
+    if (cart != NULL) {
+        memcpy(mmu->boot_rom, DMG_BUILTIN_BOOTROM, sizeof(DMG_BUILTIN_BOOTROM));
+        mmu->boot_rom_active = true;
+        mmu->io[0x00] = 0xCFu; /* P1 / JOYP */
+        return;
+    }
 
     /* Post-Boot ROM DMG I/O κατάσταση (Pan Docs) */
     mmu->io[0x00] = 0xCFu; /* P1 / JOYP */

@@ -1,11 +1,13 @@
 #ifndef APU_H
 #define APU_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #define APU_SAMPLE_RATE 44100u
+#define APU_RING_SIZE   32768u /* 16384 stereo frames (~371 ms χωρητικότητα) */
 
 typedef struct APU {
     /* Registers NR10-NR52 & Wave RAM (0xFF10-0xFF3F) */
@@ -56,19 +58,31 @@ typedef struct APU {
     uint8_t  ch4_vol;
     uint8_t  ch4_env_timer;
 
-    /* Downsampling & High-pass filter */
+    /* Oversampling (Box-filter), Downsampling & High-pass filter */
     double   sample_accum;
+    double   dynamic_rate;
+    double   sum_left;
+    double   sum_right;
+    uint32_t sum_count;
     float    cap_left;
     float    cap_right;
 
-    /* Output stereo ring buffer (interleaved L, R float samples) */
-    float    out_buf[4096];
-    size_t   out_count;
+    /* Lock-Free Stereo Ring Buffer (interleaved L, R float samples) */
+    float       ring_buf[APU_RING_SIZE];
+    atomic_uint ring_read;
+    atomic_uint ring_write;
+    float       last_left;
+    float       last_right;
+    bool        muted;
 } APU;
 
-void    apu_init(APU *apu);
-void    apu_tick(APU *apu); /* Προχωράει 1 M-cycle (4 T-cycles) */
-uint8_t apu_read(const APU *apu, uint16_t addr);
-void    apu_write(APU *apu, uint16_t addr, uint8_t val);
+void     apu_init(APU *apu);
+void     apu_tick(APU *apu); /* Προχωράει 1 M-cycle (4 T-cycles) */
+uint8_t  apu_read(const APU *apu, uint16_t addr);
+void     apu_write(APU *apu, uint16_t addr, uint8_t val);
+
+uint32_t apu_ring_available(const APU *apu);
+void     apu_ring_clear(APU *apu);
+void     apu_ring_pop(APU *apu, float *dst, size_t float_count);
 
 #endif

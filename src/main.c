@@ -41,6 +41,13 @@ typedef struct {
     SerialMonitor mon;
 } EmulatorSystem;
 
+static void sdl_audio_callback(void *userdata, Uint8 *stream, int len) {
+    APU *apu = (APU *)userdata;
+    float *dst = (float *)stream;
+    size_t float_count = (size_t)len / sizeof(float);
+    apu_ring_pop(apu, dst, float_count);
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [--bootrom <dmg_boot.bin>] [--headless] [--max-cycles <N>] [--dump-ppm <out.ppm>] [<rom.gb>]\n",
@@ -99,7 +106,7 @@ static bool write_ppm(const char *path, const uint32_t *fb) {
     return true;
 }
 
-static bool system_boot_or_reset(EmulatorSystem *sys, PpuPalettePreset pal) {
+static bool system_boot_or_reset(EmulatorSystem *sys, PpuPalettePreset pal, bool muted) {
     memset(&sys->mon, 0, sizeof(sys->mon));
 
     mmu_init(&sys->mmu, sys->cart_loaded ? &sys->cart : NULL);
@@ -113,9 +120,10 @@ static bool system_boot_or_reset(EmulatorSystem *sys, PpuPalettePreset pal) {
     ppu_set_palette(&sys->ppu, pal);
     apu_init(&sys->apu);
     if (sys->mmu.boot_rom_active) {
-        memset(&sys->apu, 0, sizeof(sys->apu));
+        memset(sys->apu.regs, 0, sizeof(sys->apu.regs));
         sys->apu.power = true;
     }
+    sys->apu.muted = muted;
     joypad_init(&sys->joypad, &sys->mmu);
     mmu_attach_ppu(&sys->mmu, &sys->ppu);
     mmu_attach_apu(&sys->mmu, &sys->apu);
@@ -125,7 +133,7 @@ static bool system_boot_or_reset(EmulatorSystem *sys, PpuPalettePreset pal) {
     return true;
 }
 
-static bool system_load_rom(EmulatorSystem *sys, const char *path, PpuPalettePreset pal) {
+static bool system_load_rom(EmulatorSystem *sys, const char *path, PpuPalettePreset pal, bool muted) {
     Cartridge new_cart;
     if (!cartridge_load(&new_cart, path)) {
         return false;
@@ -137,7 +145,7 @@ static bool system_load_rom(EmulatorSystem *sys, const char *path, PpuPalettePre
     sys->cart        = new_cart;
     sys->cart_loaded = true;
     snprintf(sys->rom_path, sizeof(sys->rom_path), "%s", path);
-    return system_boot_or_reset(sys, pal);
+    return system_boot_or_reset(sys, pal, muted);
 }
 
 static bool check_blargg_mem_output(const MMU *mmu, bool *mem_running, SerialMonitor *mon) {
@@ -224,7 +232,7 @@ static int run_headless(EmulatorSystem *sys, uint64_t max_cycles, const char *du
         if (cycles < 0) {
             return 1;
         }
-        sys->apu.out_count = 0u;
+        apu_ring_clear(&sys->apu);
         if (sys->mon.len != prev_len) {
             serial_active = true;
         }
@@ -267,17 +275,37 @@ static void trigger_save_state(EmulatorSystem *sys, GuiState *gui) {
     }
 }
 
-static void trigger_load_state(EmulatorSystem *sys, GuiState *gui) {
+static void trigger_load_state(EmulatorSystem *sys, GuiState *gui, SDL_AudioDeviceID audio_dev, double *drc_integral) {
     if (!sys->cart_loaded) {
         gui_show_toast(gui, "NO ROM LOADED");
         return;
     }
     char path[1200];
     savestate_build_path(&sys->cart, gui->state_slot, path, sizeof(path));
-    if (savestate_load(path, &sys->cpu, &sys->mmu, &sys->ppu, &sys->apu, &sys->joypad, &sys->cart)) {
+    if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
+    bool ok = savestate_load(path, &sys->cpu, &sys->mmu, &sys->ppu, &sys->apu, &sys->joypad, &sys->cart);
+    sys->apu.muted        = gui->muted;
+    sys->apu.dynamic_rate = (double)APU_SAMPLE_RATE;
+    apu_ring_clear(&sys->apu);
+    *drc_integral = 0.0;
+    if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
+
+    if (ok) {
         gui_show_toast(gui, "LOADED SLOT %d", gui->state_slot);
     } else {
         gui_show_toast(gui, "NO STATE IN SLOT %d", gui->state_slot);
+    }
+}
+
+static void prefill_audio_buffer(EmulatorSystem *sys, int frames) {
+    if (!sys->cart_loaded) return;
+    for (int f = 0; f < frames; f++) {
+        int fc = 0;
+        while (fc < M_CYCLES_PER_FRAME) {
+            int sc = cpu_step(&sys->cpu);
+            if (sc < 0) break;
+            fc += sc;
+        }
     }
 }
 
@@ -289,6 +317,7 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
     }
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
 
     SDL_Window *window = SDL_CreateWindow(
         "GB Emulator (DMG) - F1: Menu",
@@ -309,6 +338,9 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
     SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
     if (!renderer) {
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!renderer) {
+        renderer = SDL_CreateRenderer(window, -1, 0);
     }
     if (!renderer) {
         fprintf(stderr, "SDL_CreateRenderer error: %s\n", SDL_GetError());
@@ -342,14 +374,17 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
         }
     }
 
-    SDL_AudioSpec want;
+    SDL_AudioSpec want, obtained;
     memset(&want, 0, sizeof(want));
     want.freq     = (int)APU_SAMPLE_RATE;
     want.format   = AUDIO_F32SYS;
     want.channels = 2;
-    want.samples  = 1024;
-    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    want.samples  = 4096;
+    want.callback = sdl_audio_callback;
+    want.userdata = &sys->apu;
+    SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &obtained, 0);
     if (audio_dev != 0) {
+        prefill_audio_buffer(sys, 6);
         SDL_PauseAudioDevice(audio_dev, 0);
     }
 
@@ -362,8 +397,9 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
     }
 
     const double freq = (double)SDL_GetPerformanceFrequency();
-    const double target_frame_ticks = freq / DMG_FPS;
+    const double base_frame_ticks = freq / DMG_FPS;
     uint64_t next_frame_ticks = SDL_GetPerformanceCounter();
+    double drc_integral = 0.0;
 
     bool running = true;
     bool fullscreen = false;
@@ -397,24 +433,39 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                 if (gui_is_active(&gui)) {
                     GuiAction act = gui_handle_key(&gui, sym);
                     ppu_set_palette(&sys->ppu, gui.palette);
+                    sys->apu.muted = gui.muted;
                     if (act == GUI_ACTION_QUIT) {
                         running = false;
                     } else if (act == GUI_ACTION_RESET) {
-                        system_boot_or_reset(sys, gui.palette);
+                        if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
+                        system_boot_or_reset(sys, gui.palette, gui.muted);
+                        drc_integral = 0.0;
+                        prefill_audio_buffer(sys, 6);
+                        if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
                         gui_show_toast(&gui, "SYSTEM RESET");
                     } else if (act == GUI_ACTION_SAVE_STATE) {
                         trigger_save_state(sys, &gui);
                     } else if (act == GUI_ACTION_LOAD_STATE) {
-                        trigger_load_state(sys, &gui);
+                        trigger_load_state(sys, &gui, audio_dev, &drc_integral);
                     } else if (act == GUI_ACTION_LOAD_ROM_FILE) {
-                        if (system_load_rom(sys, gui.selected_path, gui.palette)) {
+                        if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
+                        bool ok = system_load_rom(sys, gui.selected_path, gui.palette, gui.muted);
+                        drc_integral = 0.0;
+                        if (ok) prefill_audio_buffer(sys, 6);
+                        if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
+                        if (ok) {
                             gui_show_toast(&gui, "LOADED: %s", sys->cart.title);
                         } else {
                             gui_show_toast(&gui, "FAILED TO LOAD ROM");
                         }
                     } else if (act == GUI_ACTION_LOAD_BOOTROM_FILE) {
                         snprintf(sys->bootrom_path, sizeof(sys->bootrom_path), "%s", gui.selected_path);
-                        if (system_boot_or_reset(sys, gui.palette)) {
+                        if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
+                        bool ok = system_boot_or_reset(sys, gui.palette, gui.muted);
+                        drc_integral = 0.0;
+                        if (ok) prefill_audio_buffer(sys, 6);
+                        if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
+                        if (ok) {
                             gui_show_toast(&gui, "BOOT ROM LOADED");
                         } else {
                             sys->bootrom_path[0] = '\0';
@@ -430,11 +481,12 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                     } else if (sym == SDLK_F5) {
                         trigger_save_state(sys, &gui);
                     } else if (sym == SDLK_F8) {
-                        trigger_load_state(sys, &gui);
+                        trigger_load_state(sys, &gui, audio_dev, &drc_integral);
                     } else if (sym == SDLK_TAB) {
                         tab_fast_forward = true;
                     } else if (sym == SDLK_m) {
                         gui.muted = !gui.muted;
+                        sys->apu.muted = gui.muted;
                         gui_show_toast(&gui, gui.muted ? "AUDIO MUTED" : "AUDIO ON");
                     } else {
                         handle_sdl_key(&sys->joypad, sym, true);
@@ -450,6 +502,7 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
         }
 
         int speed = tab_fast_forward ? 4 : gui.speed_multiplier;
+
         if (sys->cart_loaded && !gui_is_active(&gui)) {
             for (int f = 0; f < speed && running; f++) {
                 int frame_cycles = 0;
@@ -467,17 +520,29 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                     }
                     frame_cycles += step_cycles;
                 }
+            }
 
-                if (audio_dev != 0 && sys->apu.out_count > 0u) {
-                    if (!gui.muted && speed == 1) {
-                        uint32_t max_queued_bytes = (uint32_t)(APU_SAMPLE_RATE * 2u * sizeof(float) / 10u);
-                        if (SDL_GetQueuedAudioSize(audio_dev) < max_queued_bytes) {
-                            SDL_QueueAudio(audio_dev, sys->apu.out_buf,
-                                           (uint32_t)(sys->apu.out_count * sizeof(float)));
-                        }
-                    }
-                    sys->apu.out_count = 0u;
-                }
+            /* PI Controller για Dynamic Rate Control (κλειδώνει στο 50% πληρότητας) */
+            uint32_t ring_avail = apu_ring_available(&sys->apu);
+            if (speed == 1) {
+                const double target = (double)(APU_RING_SIZE / 2u);
+                double error = (target - (double)ring_avail) / target;
+                if (error > 1.0) error = 1.0;
+                if (error < -1.0) error = -1.0;
+
+                drc_integral += error * 0.0005;
+                if (drc_integral > 0.004) drc_integral = 0.004;
+                if (drc_integral < -0.004) drc_integral = -0.004;
+
+                double adjust = 0.004 * error + drc_integral;
+                if (adjust > 0.006) adjust = 0.006;
+                if (adjust < -0.006) adjust = -0.006;
+
+                double desired_rate = (double)APU_SAMPLE_RATE * (1.0 + adjust);
+                sys->apu.dynamic_rate = sys->apu.dynamic_rate * 0.90 + desired_rate * 0.10;
+            } else {
+                sys->apu.dynamic_rate = (double)APU_SAMPLE_RATE;
+                drc_integral = 0.0;
             }
         }
 
@@ -489,17 +554,35 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                    sys->cart_loaded ? sys->cart.title : "NO ROM");
         SDL_RenderPresent(renderer);
 
-        next_frame_ticks += (uint64_t)target_frame_ticks;
-        uint64_t now = SDL_GetPerformanceCounter();
-        if (next_frame_ticks > now) {
-            double remaining_ms = ((double)(next_frame_ticks - now) * 1000.0) / freq;
-            if (remaining_ms > 1.5) {
-                SDL_Delay((uint32_t)(remaining_ms - 1.0));
+        /* Pacing πάνω στο Ring Buffer */
+        if (audio_dev != 0 && sys->cart_loaded && !gui_is_active(&gui) && speed == 1) {
+            const uint32_t callback_floats = (uint32_t)obtained.samples * 2u;
+            const uint32_t max_fill = callback_floats * 2u;
+            while (running) {
+                uint32_t avail = apu_ring_available(&sys->apu);
+                if (avail <= max_fill) {
+                    break;
+                }
+                if (avail > max_fill + 1500u) {
+                    SDL_Delay(1);
+                } else {
+                    SDL_Delay(0);
+                }
             }
-            while (SDL_GetPerformanceCounter() < next_frame_ticks) {
-            }
+            next_frame_ticks = SDL_GetPerformanceCounter();
         } else {
-            next_frame_ticks = now;
+            next_frame_ticks += (uint64_t)base_frame_ticks;
+            uint64_t now = SDL_GetPerformanceCounter();
+            if (next_frame_ticks > now) {
+                double remaining_ms = ((double)(next_frame_ticks - now) * 1000.0) / freq;
+                if (remaining_ms > 2.5) {
+                    SDL_Delay((uint32_t)(remaining_ms - 2.0));
+                }
+                while (SDL_GetPerformanceCounter() < next_frame_ticks) {
+                }
+            } else {
+                next_frame_ticks = now;
+            }
         }
     }
 
@@ -556,7 +639,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (rom_path) {
-        if (!system_load_rom(&sys, rom_path, PPU_PALETTE_DMG_GREEN)) {
+        if (!system_load_rom(&sys, rom_path, PPU_PALETTE_DMG_GREEN, false)) {
             fprintf(stderr, "Failed to load ROM: %s\n", rom_path);
             return 1;
         }
@@ -566,7 +649,7 @@ int main(int argc, char *argv[]) {
         print_usage(argv[0]);
         return 1;
     } else {
-        system_boot_or_reset(&sys, PPU_PALETTE_DMG_GREEN);
+        system_boot_or_reset(&sys, PPU_PALETTE_DMG_GREEN, false);
     }
 
     if (!headless && !has_display_env()) {
