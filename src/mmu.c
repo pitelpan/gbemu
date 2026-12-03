@@ -1,4 +1,3 @@
-#include "bootrom_dmg.h"
 #include "mmu.h"
 #include "ppu.h"
 #include "joypad.h"
@@ -26,18 +25,13 @@ static bool ppu_blocks_addr(const MMU *mmu, uint16_t addr) {
 
 void mmu_init(MMU *mmu, Cartridge *cart) {
     memset(mmu, 0, sizeof(MMU));
-    mmu->cart      = cart;
-    mmu->vram_bank = 0u;
-    mmu->wram_bank = 1u;
+    mmu->cart            = cart;
+    mmu->vram_bank       = 0u;
+    mmu->wram_bank       = 1u;
+    mmu->boot_rom_active = false;
+    mmu->boot_rom_loaded = false;
 
-    if (cart != NULL) {
-        memcpy(mmu->boot_rom, DMG_BUILTIN_BOOTROM, sizeof(DMG_BUILTIN_BOOTROM));
-        mmu->boot_rom_active = true;
-        mmu->io[0x00] = 0xCFu; /* P1 / JOYP */
-        return;
-    }
-
-    /* Post-Boot ROM DMG I/O κατάσταση (Pan Docs) */
+    /* Post-Boot ROM DMG I/O κατάσταση όταν δεν έχει φορτωθεί εξωτερικό boot ROM */
     mmu->io[0x00] = 0xCFu; /* P1 / JOYP */
     mmu->io[0x01] = 0x00u; /* SB */
     mmu->io[0x02] = 0x7Eu; /* SC */

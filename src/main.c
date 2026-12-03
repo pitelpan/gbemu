@@ -256,6 +256,7 @@ static int run_headless(EmulatorSystem *sys, uint64_t max_cycles, const char *du
         return sys->mon.passed ? 0 : 1;
     }
 
+    cpu_dump_state(&sys->cpu);
     fprintf(stderr, "\nReached max_cycles (%llu) without Passed/Failed in Serial output.\n",
             (unsigned long long)max_cycles);
     return 1;
@@ -379,12 +380,12 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
     want.freq     = (int)APU_SAMPLE_RATE;
     want.format   = AUDIO_F32SYS;
     want.channels = 2;
-    want.samples  = 4096;
+    want.samples  = 1024;
     want.callback = sdl_audio_callback;
     want.userdata = &sys->apu;
     SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &obtained, 0);
     if (audio_dev != 0) {
-        prefill_audio_buffer(sys, 6);
+        prefill_audio_buffer(sys, 4);
         SDL_PauseAudioDevice(audio_dev, 0);
     }
 
@@ -440,7 +441,7 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                         if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
                         system_boot_or_reset(sys, gui.palette, gui.muted);
                         drc_integral = 0.0;
-                        prefill_audio_buffer(sys, 6);
+                        prefill_audio_buffer(sys, 4);
                         if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
                         gui_show_toast(&gui, "SYSTEM RESET");
                     } else if (act == GUI_ACTION_SAVE_STATE) {
@@ -451,7 +452,7 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                         if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
                         bool ok = system_load_rom(sys, gui.selected_path, gui.palette, gui.muted);
                         drc_integral = 0.0;
-                        if (ok) prefill_audio_buffer(sys, 6);
+                        if (ok) prefill_audio_buffer(sys, 4);
                         if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
                         if (ok) {
                             gui_show_toast(&gui, "LOADED: %s", sys->cart.title);
@@ -463,7 +464,7 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                         if (audio_dev != 0) SDL_LockAudioDevice(audio_dev);
                         bool ok = system_boot_or_reset(sys, gui.palette, gui.muted);
                         drc_integral = 0.0;
-                        if (ok) prefill_audio_buffer(sys, 6);
+                        if (ok) prefill_audio_buffer(sys, 4);
                         if (audio_dev != 0) SDL_UnlockAudioDevice(audio_dev);
                         if (ok) {
                             gui_show_toast(&gui, "BOOT ROM LOADED");
@@ -522,7 +523,7 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                 }
             }
 
-            /* PI Controller για Dynamic Rate Control (κλειδώνει στο 50% πληρότητας) */
+            /* PI Controller για DRC κοντά στο 50% του APU_RING_SIZE */
             uint32_t ring_avail = apu_ring_available(&sys->apu);
             if (speed == 1) {
                 const double target = (double)(APU_RING_SIZE / 2u);
@@ -531,12 +532,12 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                 if (error < -1.0) error = -1.0;
 
                 drc_integral += error * 0.0005;
-                if (drc_integral > 0.004) drc_integral = 0.004;
-                if (drc_integral < -0.004) drc_integral = -0.004;
+                if (drc_integral > 0.005) drc_integral = 0.005;
+                if (drc_integral < -0.005) drc_integral = -0.005;
 
-                double adjust = 0.004 * error + drc_integral;
-                if (adjust > 0.006) adjust = 0.006;
-                if (adjust < -0.006) adjust = -0.006;
+                double adjust = 0.005 * error + drc_integral;
+                if (adjust > 0.01) adjust = 0.01;
+                if (adjust < -0.01) adjust = -0.01;
 
                 double desired_rate = (double)APU_SAMPLE_RATE * (1.0 + adjust);
                 sys->apu.dynamic_rate = sys->apu.dynamic_rate * 0.90 + desired_rate * 0.10;
@@ -554,20 +555,11 @@ static int run_sdl(EmulatorSystem *sys, uint64_t max_cycles, const char *dump_pp
                    sys->cart_loaded ? sys->cart.title : "NO ROM");
         SDL_RenderPresent(renderer);
 
-        /* Pacing πάνω στο Ring Buffer */
+        /* Pacing με όριο στο 75% του APU_RING_SIZE για να μην μπουκώνει */
         if (audio_dev != 0 && sys->cart_loaded && !gui_is_active(&gui) && speed == 1) {
-            const uint32_t callback_floats = (uint32_t)obtained.samples * 2u;
-            const uint32_t max_fill = callback_floats * 2u;
-            while (running) {
-                uint32_t avail = apu_ring_available(&sys->apu);
-                if (avail <= max_fill) {
-                    break;
-                }
-                if (avail > max_fill + 1500u) {
-                    SDL_Delay(1);
-                } else {
-                    SDL_Delay(0);
-                }
+            const uint32_t soft_cap = (APU_RING_SIZE * 3u) / 4u;
+            while (running && apu_ring_available(&sys->apu) > soft_cap) {
+                SDL_Delay(1);
             }
             next_frame_ticks = SDL_GetPerformanceCounter();
         } else {

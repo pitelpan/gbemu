@@ -123,15 +123,23 @@ void apu_init(APU *apu) {
 static uint16_t ch1_calc_sweep_freq(APU *apu) {
     uint8_t nr10 = apu->regs[0x00];
     uint8_t shift = nr10 & 0x07u;
-    uint16_t delta = (uint16_t)(apu->ch1_sweep_shadow >> shift);
-    uint16_t new_freq = (nr10 & 0x08u)
-        ? (uint16_t)(apu->ch1_sweep_shadow - delta)
-        : (uint16_t)(apu->ch1_sweep_shadow + delta);
+    int32_t delta = (int32_t)(apu->ch1_sweep_shadow >> shift);
+    int32_t new_freq;
 
-    if (new_freq > 2047u) {
-        apu->ch1_enabled = false;
+    if (nr10 & 0x08u) {
+        /* Sweep down (μείωση): δεν προκαλεί overflow */
+        new_freq = (int32_t)apu->ch1_sweep_shadow - delta;
+        if (new_freq < 0) {
+            new_freq = 0;
+        }
+    } else {
+        /* Sweep up (αύξηση): απενεργοποιεί το CH1 αν ξεπεράσει το 2047 */
+        new_freq = (int32_t)apu->ch1_sweep_shadow + delta;
+        if (new_freq > 2047) {
+            apu->ch1_enabled = false;
+        }
     }
-    return new_freq;
+    return (uint16_t)new_freq;
 }
 
 static uint16_t ch4_period_tcycles(uint8_t nr43) {
@@ -166,7 +174,7 @@ static void apu_clock_sweep(APU *apu) {
 
         if (apu->ch1_sweep_enabled && period > 0u) {
             uint16_t new_freq = ch1_calc_sweep_freq(apu);
-            if (new_freq <= 2047u && (apu->regs[0x00] & 0x07u) > 0u) {
+            if (apu->ch1_enabled && new_freq <= 2047u && (apu->regs[0x00] & 0x07u) > 0u) {
                 apu->ch1_sweep_shadow = new_freq;
                 apu->ch1_freq = new_freq;
                 apu->regs[0x03] = (uint8_t)(new_freq & 0xFFu);
